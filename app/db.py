@@ -20,6 +20,8 @@ from app.sql_filter import (
 )
 
 DEFAULT_VENDOR_OVERRIDE_DAYS = 30
+# Past-due on_order lines older than this are ignored when seeding sim stock (stale PO rows).
+ON_ORDER_PAST_DUE_GRACE_DAYS = max(0, int(os.getenv("ON_ORDER_PAST_DUE_GRACE_DAYS", "7")))
 
 
 @dataclass(frozen=True)
@@ -946,15 +948,15 @@ def get_sim_input_data(
                 for row in on_order_rows
             ]
 
-        stock_level, sim_rio_on_order = _apply_due_on_order_to_stock(
-            sim_rio_on_order,
-            _to_number(item.get("stock_level"), default=0),
-            as_of_day=series_end,
+        # Same starting qty as the catalog grid (live_avail ± reserved when flagged).
+        # On-order stays on delivery days in the sim API — do not fold into actual_stock.
+        sim_start_stock = effective_stock_qty(
+            item, include_reserved=include_reserved_in_stock
         )
 
         sim_rio_items = [
             {
-                "actual_stock": stock_level,
+                "actual_stock": sim_start_stock,
                 "buy_freq": _to_number(item.get("buy_freq"), default=0),
                 "del_time": _to_number(item.get("del_time"), default=0),
                 "description": item.get("description") or item.get("item_number"),
@@ -2334,15 +2336,24 @@ def _apply_due_on_order_to_stock(
     sim_rio_on_order: list[dict[str, Any]],
     stock_level: int | float,
     as_of_day: date | None = None,
+    *,
+    max_past_due_days: int | None = None,
 ) -> tuple[int | float, list[dict[str, Any]]]:
-    """Qty due on/before as_of_day counts as inbound stock; only future rows stay on order."""
+    """Qty due on/before as_of_day counts as inbound stock; only future rows stay on order.
+
+    Very old past-due lines are skipped so stale open PO rows do not block min-max
+    replenishment when physical stock is still zero.
+    """
     ref = as_of_day or date.today()
+    grace = ON_ORDER_PAST_DUE_GRACE_DAYS if max_past_due_days is None else max(0, max_past_due_days)
     due_qty = 0.0
     future_rows: list[dict[str, Any]] = []
     for row in sim_rio_on_order:
         qty = _to_number(row.get("est_deliv_qty"), default=0)
         deliv_day = _coerce_sql_date(row.get("est_deliv_date"))
         if deliv_day is not None and deliv_day <= ref:
+            if grace is not None and (ref - deliv_day).days > grace:
+                continue
             due_qty += qty
             continue
         future_rows.append(row)
