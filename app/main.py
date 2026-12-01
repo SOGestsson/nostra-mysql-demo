@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app import db, auth as auth_module, forecast as forecast_module, ui_config as ui_config_module, assistant as assistant_module
+from app import reserved_in_stock
 from app.m7_schema import (
     CREATE_TABLES,
     LiveDatabaseRefused,
@@ -91,6 +92,17 @@ class AddOrderLinePayload(BaseModel):
     description: str | None = None
     vendor_name: str | None = None
     unit_price: float | None = None
+
+
+class OrderLineUnitPriceQuotePayload(BaseModel):
+    unit_price: float
+    vendor_name: str | None = None
+    comment: str | None = None
+
+
+class OrderLineUnitPriceSelectionPayload(BaseModel):
+    source: str
+    quote_id: int | None = None
 
 
 class MergeOrderLinesPayload(BaseModel):
@@ -434,6 +446,65 @@ def assistant_chat(
     except Exception as exc:
         logger.exception("assistant chat failed")
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+class ReservedInStockKeysPayload(BaseModel):
+    keys: list[str] = Field(default_factory=list, max_length=20000)
+    checked: bool = True
+
+
+@app.get("/reserved-in-stock")
+def list_reserved_in_stock(
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        with db.connection(db_name) as conn:
+            return {"keys": reserved_in_stock.list_checked_keys(conn)}
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
+
+
+@app.put("/reserved-in-stock")
+def set_reserved_in_stock(
+    payload: ReservedInStockKeysPayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    user = require_request_user(authorization, db_name)
+    try:
+        with db.connection(db_name) as conn:
+            changed = reserved_in_stock.set_keys_checked(
+                conn,
+                payload.keys,
+                payload.checked,
+                user_id=user.get("id"),
+                user_name=user.get("username") or user.get("email"),
+            )
+            return {"changed": changed, "keys": reserved_in_stock.list_checked_keys(conn)}
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
+
+
+@app.post("/reserved-in-stock/merge")
+def merge_reserved_in_stock(
+    payload: ReservedInStockKeysPayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    user = require_request_user(authorization, db_name)
+    try:
+        with db.connection(db_name) as conn:
+            added = reserved_in_stock.merge_local_keys(
+                conn,
+                payload.keys,
+                user_id=user.get("id"),
+                user_name=user.get("username") or user.get("email"),
+            )
+            return {"added": added, "keys": reserved_in_stock.list_checked_keys(conn)}
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
 
 
 @app.put("/items/{item_id}/vendor-override")
@@ -886,6 +957,174 @@ def get_item_by_number(
         if not item:
             return {"found": False, "item": None}
         return {"found": True, "item": item}
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.get("/items/{item_id}/unit-price-quotes")
+def list_item_unit_price_quotes(
+    item_id: int,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        quotes = db.list_item_unit_price_quotes(item_id, db_name)
+        return {"item_id": item_id, "quotes": quotes}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.post("/items/{item_id}/unit-price-quotes", status_code=status.HTTP_201_CREATED)
+def add_item_unit_price_quote(
+    item_id: int,
+    payload: OrderLineUnitPriceQuotePayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    user = require_request_user(authorization, db_name)
+    try:
+        quote = db.add_item_unit_price_quote(
+            item_id,
+            unit_price=payload.unit_price,
+            vendor_name=payload.vendor_name,
+            comment=payload.comment,
+            recorded_by=user.get("id"),
+            recorded_by_name=user.get("username") or user.get("email"),
+            database=db_name,
+        )
+        return {"quote": quote}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.put("/items/{item_id}/unit-price-quotes/{quote_id}")
+def update_item_unit_price_quote(
+    item_id: int,
+    quote_id: int,
+    payload: OrderLineUnitPriceQuotePayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        quote = db.update_item_unit_price_quote(
+            item_id,
+            quote_id,
+            unit_price=payload.unit_price,
+            vendor_name=payload.vendor_name,
+            comment=payload.comment,
+            database=db_name,
+        )
+        return {"quote": quote}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.delete("/items/{item_id}/unit-price-quotes/{quote_id}")
+def delete_item_unit_price_quote(
+    item_id: int,
+    quote_id: int,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        result = db.delete_item_unit_price_quote(item_id, quote_id, db_name)
+        return result
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.put("/items/{item_id}/unit-price-selection")
+def set_item_unit_price_selection(
+    item_id: int,
+    payload: OrderLineUnitPriceSelectionPayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        row = db.set_item_unit_price_selection(
+            item_id,
+            source=payload.source,
+            quote_id=payload.quote_id,
+            database=db_name,
+        )
+        return {"row": row}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.get("/order-lines/{order_line_id}/unit-price-quotes")
+def list_order_line_unit_price_quotes(
+    order_line_id: int,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        quotes = db.list_order_line_unit_price_quotes(order_line_id, db_name)
+        return {"order_line_id": order_line_id, "quotes": quotes}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.post("/order-lines/{order_line_id}/unit-price-quotes", status_code=status.HTTP_201_CREATED)
+def add_order_line_unit_price_quote(
+    order_line_id: int,
+    payload: OrderLineUnitPriceQuotePayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    user = require_request_user(authorization, db_name)
+    try:
+        quote = db.add_order_line_unit_price_quote(
+            order_line_id,
+            unit_price=payload.unit_price,
+            vendor_name=payload.vendor_name,
+            comment=payload.comment,
+            recorded_by=user.get("id"),
+            recorded_by_name=user.get("username") or user.get("email"),
+            database=db_name,
+        )
+        return {"quote": quote}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.put("/order-lines/{order_line_id}/unit-price-selection")
+def set_order_line_unit_price_selection(
+    order_line_id: int,
+    payload: OrderLineUnitPriceSelectionPayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        row = db.set_order_line_unit_price_selection(
+            order_line_id,
+            source=payload.source,
+            quote_id=payload.quote_id,
+            database=db_name,
+        )
+        return {"row": row}
+    except ValueError as extra:
+        raise HTTPException(status_code=400, detail=str(extra)) from extra
     except mysql.connector.Error as extra:
         raise HTTPException(status_code=500, detail=extra.msg) from extra
 
@@ -1372,6 +1611,22 @@ def execute_ddl(
         return {"status": "ok", "table": table_name}
     except ValueError as extra:
         raise HTTPException(status_code=400, detail=str(extra)) from extra
+    except mysql.connector.Error as extra:
+        raise HTTPException(status_code=500, detail=extra.msg) from extra
+
+
+@app.post("/bc-app-dev/refresh")
+def refresh_bc_app_dev_catalog(
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name, admin=True)
+    try:
+        from app.bc_app_dev import refresh_bc_app_dev_items
+
+        with db.connection(db_name) as conn:
+            result = refresh_bc_app_dev_items(conn)
+        return {"db_name": db_name, **result}
     except mysql.connector.Error as extra:
         raise HTTPException(status_code=500, detail=extra.msg) from extra
 
