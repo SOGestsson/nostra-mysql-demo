@@ -107,6 +107,39 @@ CREATE_TABLES: dict[str, str] = {
             PRIMARY KEY (item_number, usage_year, usage_month)
         )
     """,
+    # Weekly stock from the ERP, in the inventory unit. One row per item and week.
+    "m7_stock_week": """
+        CREATE TABLE IF NOT EXISTS m7_stock_week (
+            item_number VARCHAR(64) NOT NULL,
+            week_start DATE NOT NULL,
+            week_end DATE NOT NULL,
+            stock_end DECIMAL(18, 4) NOT NULL,
+            min_stock DECIMAL(18, 4) NOT NULL,
+            days_zero SMALLINT NOT NULL DEFAULT 0,
+            in_qty DECIMAL(18, 4) NOT NULL DEFAULT 0,
+            out_qty DECIMAL(18, 4) NOT NULL DEFAULT 0,
+            PRIMARY KEY (item_number, week_start)
+        )
+    """,
+    # Supply orders from the ERP: planned (MRP) and firmed production and purchase lines.
+    # Qty is in the item's inventory unit. Level says how committed the line is:
+    # Planned, PlannedApproved, Firmed, Scheduled, Confirmed, Started.
+    "m7_supply_order": """
+        CREATE TABLE IF NOT EXISTS m7_supply_order (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            item_number VARCHAR(64) NOT NULL,
+            order_type VARCHAR(16) NOT NULL,
+            level VARCHAR(16) NOT NULL,
+            order_id VARCHAR(64) NOT NULL DEFAULT '',
+            account VARCHAR(64) NOT NULL DEFAULT '',
+            order_date DATE NULL,
+            delivery_date DATE NOT NULL,
+            confirmed_date DATE NULL,
+            qty DECIMAL(18, 4) NOT NULL,
+            overdue TINYINT NOT NULL DEFAULT 0,
+            KEY idx_m7_supply_order_item (item_number)
+        )
+    """,
     "m7_forecast": """
         CREATE TABLE IF NOT EXISTS m7_forecast (
             id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -147,6 +180,19 @@ CREATE_TABLES: dict[str, str] = {
             started_at DATETIME NOT NULL,
             status VARCHAR(16) NOT NULL,
             message TEXT NOT NULL
+        )
+    """,
+    "m7_sync_feed": """
+        CREATE TABLE IF NOT EXISTS m7_sync_feed (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            run_id VARCHAR(64) NOT NULL,
+            feed VARCHAR(40) NOT NULL,
+            started_at DATETIME NOT NULL,
+            finished_at DATETIME NULL,
+            rows_loaded INT NULL,
+            status VARCHAR(16) NOT NULL,
+            message TEXT NULL,
+            KEY idx_m7_sync_feed_run (run_id, id)
         )
     """,
 }
@@ -215,6 +261,163 @@ def create_m7_tables(conn) -> dict[str, str]:
     return states
 
 
+SUPPLY_LEVELS = ("Planned", "PlannedApproved", "Firmed", "Scheduled", "Confirmed", "Started")
+SUPPLY_TYPES = ("Production", "Purchase")
+
+
+def normalize_supply_order_rows(rows: list[dict]) -> list[tuple]:
+    """Validate ERP supply order lines (SupplyOrders extract) for one bulk replace.
+
+    Expected keys: ItemId, OrderType, Level, OrderId, Account, OrderDate,
+    DeliveryDate, ConfirmedDate, Qty, Overdue. Qty must be in the inventory unit.
+    """
+    def text(value) -> str:
+        return "" if value is None else str(value).strip()
+
+    def day(value) -> str | None:
+        raw = text(value)
+        if not raw or raw.upper() == "NULL":
+            return None
+        raw = raw[:10]
+        if "." in raw:
+            parts = raw.split(".")
+            return f"{int(parts[2]):04d}-{int(parts[1]):02d}-{int(parts[0]):02d}"
+        parts = raw.split("-")
+        return f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+
+    prepared: list[tuple] = []
+    for row in rows or []:
+        item_number = text(row.get("ItemId") or row.get("item_number"))
+        if not item_number:
+            continue
+        order_type = text(row.get("OrderType") or row.get("order_type"))
+        level = text(row.get("Level") or row.get("level"))
+        if order_type not in SUPPLY_TYPES:
+            raise ValueError(f"Unknown OrderType {order_type!r} for {item_number}")
+        if level not in SUPPLY_LEVELS:
+            raise ValueError(f"Unknown Level {level!r} for {item_number}")
+        delivery = day(row.get("DeliveryDate") or row.get("delivery_date"))
+        if not delivery:
+            raise ValueError(f"DeliveryDate missing for {item_number}")
+        qty = float(text(row.get("Qty") or row.get("qty")).replace(",", "."))
+        if qty <= 0:
+            continue
+        overdue_raw = text(row.get("Overdue") or row.get("overdue"))
+        prepared.append(
+            (
+                item_number,
+                order_type,
+                level,
+                text(row.get("OrderId") or row.get("order_id"))[:64],
+                text(row.get("Account") or row.get("account"))[:64],
+                day(row.get("OrderDate") or row.get("order_date")),
+                delivery,
+                day(row.get("ConfirmedDate") or row.get("confirmed_date")),
+                qty,
+                1 if overdue_raw in ("1", "true", "True") else 0,
+            )
+        )
+    return prepared
+
+
+def replace_supply_orders(conn, rows: list[dict]) -> dict[str, int]:
+    """Replace every supply order line. The extract is a full snapshot."""
+    prepared = normalize_supply_order_rows(rows)
+    with conn.cursor() as cursor:
+        cursor.execute(CREATE_TABLES["m7_supply_order"])
+        cursor.execute("DELETE FROM m7_supply_order")
+        if prepared:
+            cursor.executemany(
+                """
+                INSERT INTO m7_supply_order
+                    (item_number, order_type, level, order_id, account,
+                     order_date, delivery_date, confirmed_date, qty, overdue)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                prepared,
+            )
+    conn.commit()
+    return {"inserted_rows": len(prepared), "items": len({row[0] for row in prepared})}
+
+
+def _day(value) -> str | None:
+    raw = "" if value is None else str(value).strip()
+    if not raw or raw.upper() == "NULL":
+        return None
+    raw = raw[:10]
+    if "." in raw:
+        parts = raw.split(".")
+        return f"{int(parts[2]):04d}-{int(parts[1]):02d}-{int(parts[0]):02d}"
+    parts = raw.split("-")
+    return f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+
+
+def normalize_stock_history_rows(rows: list[dict]) -> list[tuple]:
+    """Validate weekly stock history (StockHistory extract) for one bulk replace.
+
+    Expected keys: ItemId, WeekStart, WeekEnd, StockEndOfWeek, MinStock,
+    DaysZeroOrBelow, InQty, OutQty. Quantities are in the inventory unit.
+    The current, unfinished week is kept; the chart stops it at today.
+    """
+    def text(value) -> str:
+        return "" if value is None else str(value).strip()
+
+    def qty(value, default=None):
+        raw = text(value).replace(",", ".")
+        if not raw:
+            return default
+        return float(raw)
+
+    prepared: dict[tuple[str, str], tuple] = {}
+    for row in rows or []:
+        item_number = text(row.get("ItemId") or row.get("item_number"))
+        if not item_number:
+            continue
+        week_start = _day(row.get("WeekStart") or row.get("week_start"))
+        week_end = _day(row.get("WeekEnd") or row.get("week_end"))
+        if not week_start or not week_end:
+            raise ValueError(f"Week dates missing for {item_number}")
+        stock_end = qty(row.get("StockEndOfWeek") if row.get("StockEndOfWeek") is not None else row.get("stock_end"))
+        if stock_end is None:
+            continue
+        min_stock = qty(row.get("MinStock") if "MinStock" in row or "min_stock" in row else None, stock_end)
+        if min_stock is None:
+            min_stock = stock_end
+        days = qty(row.get("DaysZeroOrBelow") if row.get("DaysZeroOrBelow") is not None else row.get("days_zero"), 0) or 0
+        prepared[(item_number, week_start)] = (
+            item_number,
+            week_start,
+            week_end,
+            stock_end,
+            min_stock,
+            int(days),
+            qty(row.get("InQty") if row.get("InQty") is not None else row.get("in_qty"), 0) or 0,
+            qty(row.get("OutQty") if row.get("OutQty") is not None else row.get("out_qty"), 0) or 0,
+        )
+    return list(prepared.values())
+
+
+def replace_stock_history(conn, rows: list[dict]) -> dict[str, int]:
+    """Replace every weekly stock row. The extract is a full snapshot."""
+    prepared = normalize_stock_history_rows(rows)
+    with conn.cursor() as cursor:
+        cursor.execute(CREATE_TABLES["m7_stock_week"])
+        cursor.execute("DELETE FROM m7_stock_week")
+        chunk = 4000
+        for start in range(0, len(prepared), chunk):
+            cursor.executemany(
+                """
+                INSERT INTO m7_stock_week
+                    (item_number, week_start, week_end, stock_end, min_stock,
+                     days_zero, in_qty, out_qty)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                prepared[start:start + chunk],
+            )
+    conn.commit()
+    return {"inserted_rows": len(prepared), "items": len({row[0] for row in prepared})}
+
+
 def normalize_m7_forecast_rows(rows: list[dict]) -> tuple[list[tuple], list[str]]:
     """Validate forecast month rows for one bulk replace.
 
@@ -239,6 +442,7 @@ def normalize_m7_forecast_rows(rows: list[dict]) -> tuple[list[tuple], list[str]
             raise ValueError(f"Bad forecast month {month} for {item_number}")
         model = row.get("model")
         run_id = row.get("run_id")
+        site = str(row.get("site") or "").strip()[:16]
         prepared.append(
             (
                 item_number,
@@ -247,6 +451,7 @@ def normalize_m7_forecast_rows(rows: list[dict]) -> tuple[list[tuple], list[str]
                 qty,
                 None if model is None else str(model)[:64],
                 None if run_id is None else str(run_id)[:64],
+                site,
             )
         )
         if item_number not in seen:
@@ -266,8 +471,10 @@ def replace_m7_forecast(conn, rows: list[dict]) -> dict[str, int]:
         cursor.execute("SHOW TABLES LIKE %s", ("m7_forecast",))
         if not cursor.fetchone():
             raise ValueError("m7_forecast is missing")
+        cursor.execute("SHOW COLUMNS FROM m7_forecast LIKE 'site'")
+        has_site = cursor.fetchone() is not None
         deleted = 0
-        if items:
+        if items and not has_site:
             for start in range(0, len(items), 500):
                 chunk = items[start : start + 500]
                 placeholders = ", ".join(["%s"] * len(chunk))
@@ -276,14 +483,31 @@ def replace_m7_forecast(conn, rows: list[dict]) -> dict[str, int]:
                     chunk,
                 )
                 deleted += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-        if prepared:
+        if items and has_site:
+            pairs = sorted({(row[0], row[6]) for row in prepared})
+            for item_number, site in pairs:
+                cursor.execute(
+                    "DELETE FROM m7_forecast WHERE item_number = %s AND site = %s",
+                    (item_number, site),
+                )
+                deleted += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+        if prepared and has_site:
+            cursor.executemany(
+                """
+                INSERT INTO m7_forecast
+                    (item_number, forecast_year, forecast_month, qty, model, run_id, site)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                prepared,
+            )
+        elif prepared:
             cursor.executemany(
                 """
                 INSERT INTO m7_forecast
                     (item_number, forecast_year, forecast_month, qty, model, run_id)
                 VALUES (%s, %s, %s, %s, %s, %s)
                 """,
-                prepared,
+                [row[:6] for row in prepared],
             )
     conn.commit()
     return {
