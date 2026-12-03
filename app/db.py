@@ -12,6 +12,7 @@ from typing import Any, Iterator
 import mysql.connector
 from mysql.connector import MySQLConnection
 
+from app.bc_app_dev import BC_APP_DEV_ITEMS_FILTER, ensure_bc_app_dev_items_table
 from app.sql_filter import (
     append_sql_filter,
     combine_sql_filters,
@@ -20,6 +21,8 @@ from app.sql_filter import (
 )
 
 DEFAULT_VENDOR_OVERRIDE_DAYS = 30
+# Past-due on_order lines older than this are ignored when seeding sim stock (stale PO rows).
+ON_ORDER_PAST_DUE_GRACE_DAYS = max(0, int(os.getenv("ON_ORDER_PAST_DUE_GRACE_DAYS", "7")))
 
 
 @dataclass(frozen=True)
@@ -346,6 +349,317 @@ def set_vendor_override(item_id: int, vendor_name: str, database: str | None = N
         conn.commit()
 
 
+def _resolve_item_id_for_item_row(conn: MySQLConnection, item_id: int) -> int:
+    row = _get_single_row(conn, "SELECT id FROM items WHERE id = %s", (item_id,))
+    if not row:
+        raise ValueError(f"Item {item_id} not found")
+    return int(row["id"])
+
+
+def _resolve_item_id_for_order_line(conn: MySQLConnection, order_line_id: int) -> int | None:
+    line = _get_single_row(
+        conn,
+        "SELECT item_id FROM order_lines WHERE id = %s AND COALESCE(deleted, 0) = 0",
+        (order_line_id,),
+    )
+    if not line:
+        raise ValueError(f"Order line {order_line_id} not found")
+    item_id = line.get("item_id")
+    return int(item_id) if item_id is not None else None
+
+
+def list_item_unit_price_quotes(
+    item_id: int,
+    database: str | None = None,
+) -> list[dict[str, Any]]:
+    with connection(database) as conn:
+        _ensure_item_unit_price_schema(conn)
+        _resolve_item_id_for_item_row(conn, item_id)
+        return _get_rows(
+            conn,
+            """
+            SELECT
+                id,
+                item_id,
+                unit_price,
+                vendor_name,
+                comment,
+                recorded_by,
+                recorded_by_name,
+                recorded_at
+            FROM item_unit_price_quotes
+            WHERE item_id = %s
+            ORDER BY recorded_at DESC, id DESC
+            """,
+            (item_id,),
+        )
+
+
+def list_order_line_unit_price_quotes(
+    order_line_id: int,
+    database: str | None = None,
+) -> list[dict[str, Any]]:
+    with connection(database) as conn:
+        _ensure_orders_tables(conn)
+        _ensure_item_unit_price_schema(conn)
+        item_id = _resolve_item_id_for_order_line(conn, order_line_id)
+        if item_id is None:
+            return []
+        return list_item_unit_price_quotes(item_id, database)
+
+
+def add_item_unit_price_quote(
+    item_id: int,
+    *,
+    unit_price: float,
+    vendor_name: str | None = None,
+    comment: str | None = None,
+    recorded_by: int | None = None,
+    recorded_by_name: str | None = None,
+    database: str | None = None,
+) -> dict[str, Any]:
+    price = float(unit_price)
+    if price <= 0:
+        raise ValueError("Unit price must be a positive number")
+    with connection(database) as conn:
+        _ensure_item_unit_price_schema(conn)
+        _resolve_item_id_for_item_row(conn, item_id)
+        vendor = str(vendor_name or "").strip() or None
+        note = str(comment or "").strip() or None
+        recorder = str(recorded_by_name or "").strip() or None
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO item_unit_price_quotes (
+                    item_id, unit_price, vendor_name, comment,
+                    recorded_by, recorded_by_name, recorded_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                """,
+                (item_id, price, vendor, note, recorded_by, recorder),
+            )
+            quote_id = int(cursor.lastrowid)
+        conn.commit()
+        row = _get_single_row(
+            conn,
+            """
+            SELECT id, item_id, unit_price, vendor_name, comment,
+                   recorded_by, recorded_by_name, recorded_at
+            FROM item_unit_price_quotes
+            WHERE id = %s
+            """,
+            (quote_id,),
+        )
+        if not row:
+            raise ValueError("Quote not found after insert")
+        return row
+
+
+def add_order_line_unit_price_quote(
+    order_line_id: int,
+    *,
+    unit_price: float,
+    vendor_name: str | None = None,
+    comment: str | None = None,
+    recorded_by: int | None = None,
+    recorded_by_name: str | None = None,
+    database: str | None = None,
+) -> dict[str, Any]:
+    with connection(database) as conn:
+        _ensure_orders_tables(conn)
+        item_id = _resolve_item_id_for_order_line(conn, order_line_id)
+        if item_id is None:
+            raise ValueError("Order line has no catalog item")
+    return add_item_unit_price_quote(
+        item_id,
+        unit_price=unit_price,
+        vendor_name=vendor_name,
+        comment=comment,
+        recorded_by=recorded_by,
+        recorded_by_name=recorded_by_name,
+        database=database,
+    )
+
+
+def update_item_unit_price_quote(
+    item_id: int,
+    quote_id: int,
+    *,
+    unit_price: float,
+    vendor_name: str | None = None,
+    comment: str | None = None,
+    database: str | None = None,
+) -> dict[str, Any]:
+    price = float(unit_price)
+    if price <= 0:
+        raise ValueError("Unit price must be a positive number")
+    with connection(database) as conn:
+        _ensure_item_unit_price_schema(conn)
+        _resolve_item_id_for_item_row(conn, item_id)
+        existing = _get_single_row(
+            conn,
+            "SELECT id FROM item_unit_price_quotes WHERE id = %s AND item_id = %s",
+            (int(quote_id), item_id),
+        )
+        if not existing:
+            raise ValueError("Quote not found for this item")
+        vendor = str(vendor_name or "").strip() or None
+        note = str(comment or "").strip() or None
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE item_unit_price_quotes
+                SET unit_price = %s, vendor_name = %s, comment = %s
+                WHERE id = %s AND item_id = %s
+                """,
+                (price, vendor, note, int(quote_id), item_id),
+            )
+        conn.commit()
+        row = _get_single_row(
+            conn,
+            """
+            SELECT id, item_id, unit_price, vendor_name, comment,
+                   recorded_by, recorded_by_name, recorded_at
+            FROM item_unit_price_quotes
+            WHERE id = %s
+            """,
+            (int(quote_id),),
+        )
+        if not row:
+            raise ValueError("Quote not found after update")
+        return row
+
+
+def delete_item_unit_price_quote(
+    item_id: int,
+    quote_id: int,
+    database: str | None = None,
+) -> dict[str, Any]:
+    with connection(database) as conn:
+        _ensure_item_unit_price_schema(conn)
+        _ensure_order_line_unit_price_schema(conn)
+        _resolve_item_id_for_item_row(conn, item_id)
+        existing = _get_single_row(
+            conn,
+            "SELECT id FROM item_unit_price_quotes WHERE id = %s AND item_id = %s",
+            (int(quote_id), item_id),
+        )
+        if not existing:
+            raise ValueError("Quote not found for this item")
+        qid = int(quote_id)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE item_unit_price_selection
+                SET source = 'item', quote_id = NULL
+                WHERE quote_id = %s
+                """,
+                (qid,),
+            )
+            cursor.execute(
+                """
+                UPDATE order_lines
+                SET unit_price_source = 'item', unit_price_quote_id = NULL
+                WHERE unit_price_quote_id = %s AND COALESCE(deleted, 0) = 0
+                """,
+                (qid,),
+            )
+            cursor.execute(
+                "DELETE FROM item_unit_price_quotes WHERE id = %s AND item_id = %s",
+                (qid, item_id),
+            )
+            if cursor.rowcount < 1:
+                raise ValueError("Quote not found for this item")
+        conn.commit()
+        return {"deleted": True, "quote_id": qid, "item_id": item_id}
+
+
+def set_item_unit_price_selection(
+    item_id: int,
+    *,
+    source: str,
+    quote_id: int | None = None,
+    database: str | None = None,
+) -> dict[str, Any]:
+    mode = str(source or "").strip().lower()
+    if mode not in {"item", "quote"}:
+        raise ValueError("source must be 'item' or 'quote'")
+    with connection(database) as conn:
+        _ensure_item_unit_price_schema(conn)
+        _resolve_item_id_for_item_row(conn, item_id)
+        selected_quote_id = None
+        if mode == "quote":
+            if quote_id is None:
+                raise ValueError("quote_id is required when source is quote")
+            quote = _get_single_row(
+                conn,
+                "SELECT id FROM item_unit_price_quotes WHERE id = %s AND item_id = %s",
+                (int(quote_id), item_id),
+            )
+            if not quote:
+                raise ValueError("Quote not found for this item")
+            selected_quote_id = int(quote_id)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO item_unit_price_selection (item_id, source, quote_id)
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE source = VALUES(source), quote_id = VALUES(quote_id)
+                """,
+                (item_id, mode, selected_quote_id),
+            )
+        conn.commit()
+        return _fetch_item_with_overrides_conn(conn, item_id, database) or {}
+
+
+def set_order_line_unit_price_selection(
+    order_line_id: int,
+    *,
+    source: str,
+    quote_id: int | None = None,
+    database: str | None = None,
+) -> dict[str, Any]:
+    mode = str(source or "").strip().lower()
+    if mode not in {"item", "quote"}:
+        raise ValueError("source must be 'item' or 'quote'")
+    with connection(database) as conn:
+        _ensure_orders_tables(conn)
+        _ensure_item_unit_price_schema(conn)
+        line = _get_single_row(
+            conn,
+            "SELECT id, order_id, item_id FROM order_lines WHERE id = %s AND COALESCE(deleted, 0) = 0",
+            (order_line_id,),
+        )
+        if not line:
+            raise ValueError(f"Order line {order_line_id} not found")
+        item_id = line.get("item_id")
+        selected_quote_id = None
+        if mode == "quote":
+            if quote_id is None:
+                raise ValueError("quote_id is required when source is quote")
+            if item_id is None:
+                raise ValueError("Order line has no catalog item")
+            quote = _get_single_row(
+                conn,
+                "SELECT id FROM item_unit_price_quotes WHERE id = %s AND item_id = %s",
+                (int(quote_id), int(item_id)),
+            )
+            if not quote:
+                raise ValueError("Quote not found for this item")
+            selected_quote_id = int(quote_id)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE order_lines
+                SET unit_price_source = %s, unit_price_quote_id = %s
+                WHERE id = %s
+                """,
+                (mode, selected_quote_id, order_line_id),
+            )
+        conn.commit()
+        return _fetch_order_item_row(conn, int(line["order_id"]), order_line_id, database) or {}
+
+
 def _ensure_purchasing_method_overrides_table(conn: MySQLConnection) -> None:
     with conn.cursor() as cursor:
         cursor.execute("""
@@ -394,16 +708,51 @@ def set_purchasing_method_override(
         conn.commit()
 
 
+def _sql_item_base_unit_price_expr(item_cols: set[str]) -> str:
+    item_price_parts: list[str] = []
+    if "unit_cost" in item_cols:
+        item_price_parts.append("NULLIF(items.unit_cost, 0)")
+    if "price" in item_cols:
+        item_price_parts.append("NULLIF(items.price, 0)")
+    if item_price_parts:
+        return f"COALESCE({', '.join(item_price_parts)})"
+    return "NULL"
+
+
+def _item_unit_price_select_sql(conn: MySQLConnection) -> str:
+    item_cols = {column.name for column in get_columns(conn, "items")}
+    base = _sql_item_base_unit_price_expr(item_cols)
+    effective = f"""CASE
+        WHEN iups.source = 'quote' AND iupq_item.id IS NOT NULL
+          THEN iupq_item.unit_price
+        ELSE {base}
+    END"""
+    return f"""
+        {base} AS item_unit_cost,
+        {effective} AS unit_cost,
+        {effective} AS unit_price,
+        {effective} AS price,
+        iups.source AS item_unit_price_source,
+        iups.quote_id AS item_unit_price_quote_id,
+        iupq_item.vendor_name AS item_selected_unit_price_vendor,
+        iupq_item.comment AS item_selected_unit_price_comment,
+        iupq_item.recorded_at AS item_selected_unit_price_recorded_at,
+        iupq_item.recorded_by_name AS item_selected_unit_price_recorded_by
+    """
+
+
 def _item_override_join_sql(vendor_override_days: int) -> str:
     return (
         "LEFT JOIN vendor_overrides vo "
         f"ON items.id = vo.item_id AND vo.set_at > DATE_SUB(NOW(), INTERVAL {vendor_override_days} DAY) "
         "LEFT JOIN purchasing_method_overrides pmo "
         "ON items.id = pmo.item_id"
+        f"{_item_unit_price_join_sql()}"
     )
 
 
-def _item_override_select_fields() -> str:
+def _item_override_select_fields(conn: MySQLConnection) -> str:
+    unit_sql = _item_unit_price_select_sql(conn)
     return (
         "items.*, "
         "items.vendor_name AS item_vendor_name, "
@@ -411,7 +760,7 @@ def _item_override_select_fields() -> str:
         "vo.set_at AS vendor_override_set_at, "
         "items.purchasing_method AS item_purchasing_method, "
         "COALESCE(pmo.purchasing_method, items.purchasing_method) AS purchasing_method, "
-        "pmo.set_at AS purchasing_method_override_set_at"
+        f"pmo.set_at AS purchasing_method_override_set_at, {unit_sql}"
     )
 
 
@@ -428,9 +777,10 @@ def _fetch_item_with_overrides_conn(
 ) -> dict[str, Any] | None:
     _ensure_vendor_overrides_table(conn)
     _ensure_purchasing_method_overrides_table(conn)
+    _ensure_item_unit_price_schema(conn)
     vendor_override_days = _get_vendor_override_days(database)
     query = (
-        f"SELECT {_item_override_select_fields()} "
+        f"SELECT {_item_override_select_fields(conn)} "
         f"FROM items {_item_override_join_sql(vendor_override_days)} "
         "WHERE items.id = %s"
     )
@@ -548,6 +898,84 @@ def _migrate_order_lines_manual_columns(conn: MySQLConnection) -> None:
         if item_id_col and str(item_id_col[2]).upper() == "NO":
             cursor.execute("ALTER TABLE order_lines MODIFY item_id INT NULL")
     conn.commit()
+
+
+def _migrate_order_lines_unit_price_columns(conn: MySQLConnection) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute("SHOW COLUMNS FROM order_lines LIKE 'unit_price_source'")
+        if not cursor.fetchone():
+            cursor.execute(
+                "ALTER TABLE order_lines "
+                "ADD COLUMN unit_price_source VARCHAR(16) NOT NULL DEFAULT 'item'"
+            )
+        cursor.execute("SHOW COLUMNS FROM order_lines LIKE 'unit_price_quote_id'")
+        if not cursor.fetchone():
+            cursor.execute(
+                "ALTER TABLE order_lines "
+                "ADD COLUMN unit_price_quote_id INT NULL DEFAULT NULL"
+            )
+    conn.commit()
+
+
+def _ensure_item_unit_price_quotes_table(conn: MySQLConnection) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS item_unit_price_quotes (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                item_id INT NOT NULL,
+                unit_price DECIMAL(18, 4) NOT NULL,
+                vendor_name VARCHAR(255) NULL,
+                comment TEXT NULL,
+                recorded_by INT NULL,
+                recorded_by_name VARCHAR(255) NULL,
+                recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_item_unit_price_quotes_item (item_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """)
+    conn.commit()
+
+
+def _ensure_item_unit_price_selection_table(conn: MySQLConnection) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS item_unit_price_selection (
+                item_id INT NOT NULL PRIMARY KEY,
+                source VARCHAR(16) NOT NULL DEFAULT 'item',
+                quote_id INT NULL DEFAULT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """)
+    conn.commit()
+
+
+def _ensure_item_unit_price_schema(conn: MySQLConnection) -> None:
+    _ensure_item_unit_price_quotes_table(conn)
+    _ensure_item_unit_price_selection_table(conn)
+
+
+def _ensure_order_line_unit_price_schema(conn: MySQLConnection) -> None:
+    _migrate_order_lines_unit_price_columns(conn)
+    _ensure_item_unit_price_schema(conn)
+
+
+def _item_unit_price_join_sql() -> str:
+    return """
+        LEFT JOIN item_unit_price_selection iups ON iups.item_id = items.id
+        LEFT JOIN item_unit_price_quotes iupq_item
+          ON iupq_item.id = iups.quote_id
+         AND COALESCE(iups.source, 'item') = 'quote'"""
+
+
+ORDER_LINE_UNIT_PRICE_JOIN_SQL = """
+            LEFT JOIN item_unit_price_quotes olup_sel
+              ON olup_sel.id = order_lines.unit_price_quote_id
+             AND order_lines.unit_price_source = 'quote'"""
+
+
+def _order_lines_catalog_from_clause() -> str:
+    return f"""
+            order_lines
+            INNER JOIN orders ON orders.id = order_lines.order_id
+            LEFT JOIN items ON items.id = order_lines.item_id{ORDER_LINE_UNIT_PRICE_JOIN_SQL}"""
 
 
 def _ensure_vendor_info_manual_column(conn: MySQLConnection) -> None:
@@ -681,12 +1109,25 @@ def list_rows(
     with connection(database) as conn:
         ensure_table_exists(conn, table_name)
         sql_filter = _sql_filter_for_table(database, table_name, grid)
+        if table_name == "items" and (grid or "").strip() == "bc_app_dev":
+            ensure_bc_app_dev_items_table(conn)
+            sql_filter = combine_sql_filters(sql_filter, BC_APP_DEV_ITEMS_FILTER)
         if table_name == "items":
             _ensure_vendor_overrides_table(conn)
             _ensure_purchasing_method_overrides_table(conn)
+            _ensure_item_unit_price_schema(conn)
             vendor_override_days = _get_vendor_override_days(database)
             join = _item_override_join_sql(vendor_override_days)
-            select = f"SELECT {_item_override_select_fields()} FROM items {join}"
+            bc_grid = (grid or "").strip() == "bc_app_dev"
+            if bc_grid:
+                join = f"{join} LEFT JOIN bc_app_dev_items bcad ON bcad.item_id = items.id"
+                select = (
+                    f"SELECT {_item_override_select_fields(conn)}, "
+                    "bcad.org_latest_date AS bc_org_latest_date "
+                    f"FROM items {join}"
+                )
+            else:
+                select = f"SELECT {_item_override_select_fields(conn)} FROM items {join}"
             item_cols = {column.name for column in get_columns(conn, "items")}
             if stock_out:
                 where = append_sql_filter(
@@ -946,15 +1387,18 @@ def get_sim_input_data(
                 for row in on_order_rows
             ]
 
-        stock_level, sim_rio_on_order = _apply_due_on_order_to_stock(
-            sim_rio_on_order,
-            _to_number(item.get("stock_level"), default=0),
-            as_of_day=series_end,
+        if end_day is not None:
+            sim_rio_on_order = _shift_on_order_for_sim_anchor(sim_rio_on_order, series_end)
+
+        # Same starting qty as the catalog grid (live_avail ± reserved when flagged).
+        # On-order stays on delivery days in the sim API — do not fold into actual_stock.
+        sim_start_stock = effective_stock_qty(
+            item, include_reserved=include_reserved_in_stock
         )
 
         sim_rio_items = [
             {
-                "actual_stock": stock_level,
+                "actual_stock": sim_start_stock,
                 "buy_freq": _to_number(item.get("buy_freq"), default=0),
                 "del_time": _to_number(item.get("del_time"), default=0),
                 "description": item.get("description") or item.get("item_number"),
@@ -1297,6 +1741,10 @@ def _ensure_orders_tables(conn: MySQLConnection) -> None:
         _migrate_order_lines_alt_pn_column(conn)
     except ValueError:
         pass
+    try:
+        _ensure_order_line_unit_price_schema(conn)
+    except ValueError:
+        pass
 
 
 def create_order_from_purchase_suggestions(
@@ -1511,19 +1959,28 @@ def _order_line_display_item_fields(conn: MySQLConnection) -> str:
     else:
         location_name_sql = "NULL AS location_name"
 
-    unit_parts: list[str] = []
+    item_price_parts: list[str] = []
     if "unit_cost" in item_cols:
-        unit_parts.append("items.unit_cost")
+        item_price_parts.append("NULLIF(items.unit_cost, 0)")
     if "price" in item_cols:
-        unit_parts.append("items.price")
-    if "manual_unit_price" in ol_cols:
-        unit_parts.append("order_lines.manual_unit_price")
-    if len(unit_parts) >= 2:
-        unit_sql = f"COALESCE({', '.join(unit_parts)})"
-    elif unit_parts:
-        unit_sql = unit_parts[0]
+        item_price_parts.append("NULLIF(items.price, 0)")
+    if item_price_parts:
+        item_unit_sql = f"COALESCE({', '.join(item_price_parts)})"
     else:
-        unit_sql = "NULL"
+        item_unit_sql = "NULL"
+    if "manual_unit_price" in ol_cols:
+        item_unit_sql = (
+            f"COALESCE({item_unit_sql}, order_lines.manual_unit_price)"
+            if item_price_parts else "order_lines.manual_unit_price"
+        )
+    if "unit_price_source" in ol_cols:
+        unit_sql = f"""CASE
+            WHEN order_lines.unit_price_source = 'quote' AND olup_sel.id IS NOT NULL
+              THEN olup_sel.unit_price
+            ELSE {item_unit_sql}
+        END"""
+    else:
+        unit_sql = item_unit_sql
 
     vendor_parts = ["vo.vendor_name", "items.vendor_name"]
     if "manual_vendor_name" in ol_cols:
@@ -1587,6 +2044,7 @@ def _order_line_display_item_fields(conn: MySQLConnection) -> str:
         "items.purchasing_method AS item_purchasing_method",
         "COALESCE(pmo.purchasing_method, items.purchasing_method) AS purchasing_method",
         "pmo.set_at AS purchasing_method_override_set_at",
+        f"{item_unit_sql} AS item_unit_cost",
         f"{unit_sql} AS unit_cost",
         f"{unit_sql} AS unit_price",
         f"{unit_sql} AS price",
@@ -1627,7 +2085,13 @@ def _order_items_select_sql(vendor_override_days: int, item_fields: str) -> str:
                 order_lines.progress AS order_line_progress,
                 order_lines.assigned_to AS order_assigned_to,
                 order_lines.purch_sugg_confirmed AS order_purch_sugg_confirmed,
-                order_lines.alt_pn AS order_alt_pn
+                order_lines.alt_pn AS order_alt_pn,
+                order_lines.unit_price_source AS order_unit_price_source,
+                order_lines.unit_price_quote_id AS order_unit_price_quote_id,
+                olup_sel.vendor_name AS order_selected_unit_price_vendor,
+                olup_sel.comment AS order_selected_unit_price_comment,
+                olup_sel.recorded_at AS order_selected_unit_price_recorded_at,
+                olup_sel.recorded_by_name AS order_selected_unit_price_recorded_by
             FROM {{from_clause}}
             {_item_override_join_sql(vendor_override_days)}
             {{where_clause}}
@@ -1798,6 +2262,7 @@ def list_order_items(
         _ensure_orders_tables(conn)
         _ensure_vendor_overrides_table(conn)
         _ensure_purchasing_method_overrides_table(conn)
+        _ensure_order_line_unit_price_schema(conn)
         vendor_override_days = _get_vendor_override_days(database)
         item_fields = _order_line_display_item_fields(conn)
         select_sql = _order_items_select_sql(vendor_override_days, item_fields)
@@ -1814,10 +2279,7 @@ def list_order_items(
                 sql_filter,
             )
             query = select_sql.format(
-                from_clause="""
-            order_lines
-            INNER JOIN orders ON orders.id = order_lines.order_id
-            LEFT JOIN items ON items.id = order_lines.item_id""",
+                from_clause=_order_lines_catalog_from_clause(),
                 where_clause=where_clause,
                 order_clause="ORDER BY order_lines.id",
             )
@@ -1832,12 +2294,12 @@ def list_order_items(
                 ).removeprefix("WHERE ")
             where_clause = append_sql_filter(f"WHERE 1=1{stock_filter}", sql_filter)
             query = select_sql.format(
-                from_clause="""
+                from_clause=f"""
             items
             LEFT JOIN order_lines
                 ON order_lines.item_id = items.id
                 AND order_lines.order_id = %s
-                AND COALESCE(order_lines.deleted, 0) = 0
+                AND COALESCE(order_lines.deleted, 0) = 0{ORDER_LINE_UNIT_PRICE_JOIN_SQL}
             LEFT JOIN orders ON orders.id = %s""",
                 where_clause=where_clause,
                 order_clause="ORDER BY items.id",
@@ -1878,10 +2340,7 @@ def list_order_lines_by_ids(
                 " AND COALESCE(order_lines.deleted, 0) = 0"
             )
             query = select_sql.format(
-                from_clause="""
-            order_lines
-            INNER JOIN orders ON orders.id = order_lines.order_id
-            LEFT JOIN items ON items.id = order_lines.item_id""",
+                from_clause=_order_lines_catalog_from_clause(),
                 where_clause=where_clause,
                 order_clause="ORDER BY order_lines.id",
             )
@@ -1907,11 +2366,12 @@ def get_item_by_item_number(item_number: str, database: str | None = None) -> di
         ensure_table_exists(conn, "items")
         _ensure_vendor_overrides_table(conn)
         _ensure_purchasing_method_overrides_table(conn)
+        _ensure_item_unit_price_schema(conn)
         vendor_override_days = _get_vendor_override_days(database)
         row = _get_single_row(
             conn,
             (
-                f"SELECT {_item_override_select_fields()} "
+                f"SELECT {_item_override_select_fields(conn)} "
                 f"FROM items {_item_override_join_sql(vendor_override_days)} "
                 f"WHERE {_item_number_where_sql()} LIMIT 1"
             ),
@@ -1930,6 +2390,7 @@ def _fetch_order_item_row(
     _ensure_orders_tables(conn)
     _ensure_vendor_overrides_table(conn)
     _ensure_purchasing_method_overrides_table(conn)
+    _ensure_item_unit_price_schema(conn)
     vendor_override_days = _get_vendor_override_days(database)
     item_fields = _order_line_display_item_fields(conn)
     query = f"""
@@ -1960,10 +2421,16 @@ def _fetch_order_item_row(
                 order_lines.progress AS order_line_progress,
                 order_lines.assigned_to AS order_assigned_to,
                 order_lines.purch_sugg_confirmed AS order_purch_sugg_confirmed,
-                order_lines.alt_pn AS order_alt_pn
+                order_lines.alt_pn AS order_alt_pn,
+                order_lines.unit_price_source AS order_unit_price_source,
+                order_lines.unit_price_quote_id AS order_unit_price_quote_id,
+                olup_sel.vendor_name AS order_selected_unit_price_vendor,
+                olup_sel.comment AS order_selected_unit_price_comment,
+                olup_sel.recorded_at AS order_selected_unit_price_recorded_at,
+                olup_sel.recorded_by_name AS order_selected_unit_price_recorded_by
             FROM order_lines
             INNER JOIN orders ON orders.id = order_lines.order_id
-            LEFT JOIN items ON items.id = order_lines.item_id
+            LEFT JOIN items ON items.id = order_lines.item_id{ORDER_LINE_UNIT_PRICE_JOIN_SQL}
             {_item_override_join_sql(vendor_override_days)}
             WHERE order_lines.order_id = %s
               AND order_lines.id = %s
@@ -2330,19 +2797,50 @@ def _coerce_sql_date(value: Any) -> date | None:
     return None
 
 
+def _shift_on_order_for_sim_anchor(
+    sim_rio_on_order: list[dict[str, Any]],
+    anchor_day: date,
+) -> list[dict[str, Any]]:
+    """When sim uses anchor_day as timeline end (not calendar today), remap deliveries.
+
+    Same idea as clipping history to ``end_day``: keep calendar offset from "today"
+  towards anchor_day so open PO lines stay aligned with the hermun start.
+    """
+    calendar_today = date.today()
+    if anchor_day == calendar_today:
+        return sim_rio_on_order
+    shifted: list[dict[str, Any]] = []
+    for row in sim_rio_on_order:
+        new_row = dict(row)
+        deliv = _coerce_sql_date(row.get("est_deliv_date"))
+        if deliv is not None:
+            new_row["est_deliv_date"] = (anchor_day + (deliv - calendar_today)).isoformat()
+        shifted.append(new_row)
+    return shifted
+
+
 def _apply_due_on_order_to_stock(
     sim_rio_on_order: list[dict[str, Any]],
     stock_level: int | float,
     as_of_day: date | None = None,
+    *,
+    max_past_due_days: int | None = None,
 ) -> tuple[int | float, list[dict[str, Any]]]:
-    """Qty due on/before as_of_day counts as inbound stock; only future rows stay on order."""
+    """Qty due on/before as_of_day counts as inbound stock; only future rows stay on order.
+
+    Very old past-due lines are skipped so stale open PO rows do not block min-max
+    replenishment when physical stock is still zero.
+    """
     ref = as_of_day or date.today()
+    grace = ON_ORDER_PAST_DUE_GRACE_DAYS if max_past_due_days is None else max(0, max_past_due_days)
     due_qty = 0.0
     future_rows: list[dict[str, Any]] = []
     for row in sim_rio_on_order:
         qty = _to_number(row.get("est_deliv_qty"), default=0)
         deliv_day = _coerce_sql_date(row.get("est_deliv_date"))
         if deliv_day is not None and deliv_day <= ref:
+            if grace is not None and (ref - deliv_day).days > grace:
+                continue
             due_qty += qty
             continue
         future_rows.append(row)
