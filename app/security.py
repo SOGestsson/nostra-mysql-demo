@@ -13,6 +13,8 @@ _DEFAULT_CORS_ORIGINS = [
     "https://petur.nostradamus-api.com",
     "https://consumables.nostradamus-api.com",
     "https://demo.nostradamus-api.com",
+    "https://bc.nostradamus-api.com",
+    "http://192.168.1.137:8082",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]

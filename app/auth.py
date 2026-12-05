@@ -479,6 +479,20 @@ def delete_user(user_id: int) -> bool:
         conn.close()
 
 
+def set_user_password(user_id: int, password: str) -> bool:
+    if len(password or "") < 8:
+        raise ValueError("Password must be at least 8 characters")
+    password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    conn = _master_conn()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("UPDATE users SET password_hash = %s WHERE id = %s", (password_hash, user_id))
+            conn.commit()
+            return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
 def verify_token(token: str) -> dict:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])

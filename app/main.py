@@ -372,6 +372,36 @@ def set_db_config(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class SetPasswordPayload(BaseModel):
+    password: str = Field(min_length=8, max_length=200)
+
+
+@app.put("/admin/users/{user_id}/password", status_code=status.HTTP_204_NO_CONTENT)
+def admin_set_user_password(
+    user_id: int,
+    payload: SetPasswordPayload,
+    authorization: str = Header(default=""),
+) -> Response:
+    actor = _require_user_manager(authorization)
+    if not actor.get("is_admin") and actor.get("id") != user_id:
+        target = auth_module.get_user_record(user_id)
+        allowed = auth_module.m7_database_names()
+        if (
+            not target
+            or target.get("is_admin")
+            or target.get("is_m7_admin")
+            or target.get("database_name") not in allowed
+        ):
+            raise HTTPException(status_code=403, detail="Admin access required")
+    try:
+        updated = auth_module.set_user_password(user_id, payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @app.delete("/admin/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 def admin_delete_user(user_id: int, authorization: str = Header(default="")) -> Response:
     actor = _require_user_manager(authorization)
