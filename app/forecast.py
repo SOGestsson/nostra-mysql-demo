@@ -37,6 +37,9 @@ SUPPORTED_MODELS = [
     "optimized_theta",
     "naive",
     "seasonal_naive",
+    "ets_seasonal",
+    "ets_trend",
+    "ets_flat",
 ]
 
 UPPER_BOUND_KEYS = ("upper_70", "upper_90", "upper_95")
