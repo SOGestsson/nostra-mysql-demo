@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from typing import Any
@@ -8,10 +10,12 @@ from typing import Any
 import mysql.connector
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 from app import db, auth as auth_module, forecast as forecast_module, ui_config as ui_config_module, assistant as assistant_module
 from app import reserved_in_stock
+from app.m7_ax_sync import schedule_loop, start_run, test_connection
 from app.m7_schema import (
     CREATE_TABLES,
     LiveDatabaseRefused,
@@ -182,7 +186,10 @@ class ReplaceSyncedVendorsPayload(BaseModel):
 @app.on_event("startup")
 def startup() -> None:
     auth_module.ensure_users_table()
+    if os.getenv("M7_SYNC_SCHEDULE", "").strip() == "1":
+        threading.Thread(target=schedule_loop, daemon=True).start()
 
+app.add_middleware(GZipMiddleware, minimum_size=2048)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_allow_origins(),
@@ -672,6 +679,27 @@ class M7ForecastReplaceBody(BaseModel):
     rows: list[dict[str, Any]] = Field(default_factory=list)
 
 
+@app.get("/m7/bulk")
+def m7_bulk(
+    table: str = Query(...),
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    """One compressed read of a large history table, with only the columns the screen draws.
+
+    `rows` is a list of value lists in `columns` order. The screen asks for this
+    instead of paging through the whole table.
+    """
+    require_request_user(authorization, db_name)
+    try:
+        columns, rows = db.compact_rows(table, db_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
+    return {"table": table, "columns": columns, "rows": rows}
+
+
 @app.post("/m7/forecast/replace")
 def m7_forecast_replace(
     payload: M7ForecastReplaceBody,
@@ -696,6 +724,35 @@ def m7_forecast_replace(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except mysql.connector.Error as exc:
         raise HTTPException(status_code=500, detail=exc.msg) from exc
+
+
+class M7SyncRequest(BaseModel):
+    action: str = "test"
+
+
+@app.post("/m7/sync/request")
+def m7_sync_request(
+    payload: M7SyncRequest,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    """The SQL Server fetch is not connected. The button must not report success."""
+    user = require_request_user(authorization, db_name)
+    if not user.get("is_m7_admin"):
+        raise HTTPException(status_code=403, detail="M7 admin access required")
+    try:
+        assert_m7_database_allowed(db_name)
+    except LiveDatabaseRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    action = payload.action if payload.action in {"test", "run", "full"} else "test"
+    try:
+        if action == "test":
+            return test_connection(db_name)
+        if not start_run(db_name, full=action == "full"):
+            return {"ok": False, "action": action, "detail": "A read is already running."}
+        return {"ok": True, "action": action, "detail": "Read started. The log updates as each feed finishes."}
+    except Exception as exc:
+        return {"ok": False, "action": action, "detail": str(exc)}
 
 
 @app.get("/databases")

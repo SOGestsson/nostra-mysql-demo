@@ -3792,6 +3792,54 @@ def quote_ident(value: str) -> str:
     return "`" + value.replace("`", "``") + "`"
 
 
+# The two history tables the M7 screen reads in full. The column lists are the
+# ones the chart and the list use; anything else in the table stays in the database.
+COMPACT_TABLES: dict[str, list[str]] = {
+    "item_histories": ["item_id", "site", "consumption_date", "qty"],
+    "m7_stock_week": [
+        "item_number", "site", "week_start", "week_end",
+        "stock_end", "min_stock", "days_zero", "in_qty",
+    ],
+}
+
+
+def _compact_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        number = float(value)
+        return int(number) if number.is_integer() else number
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def compact_rows(table_name: str, database: str | None) -> tuple[list[str], list[list[Any]]]:
+    """Every row of an allowed history table, as value lists in a fixed column order.
+
+    A column the company's table does not have is left out, so a table without
+    a site column still loads.
+    """
+    wanted = COMPACT_TABLES.get(table_name)
+    if wanted is None:
+        raise ValueError(f"Table '{table_name}' is not available this way")
+    with connection(database) as conn:
+        present = {column.name for column in get_columns(conn, table_name)}
+        if not present:
+            raise ValueError(f"Table '{table_name}' not found")
+        columns = [name for name in wanted if name in present]
+        if not columns:
+            raise ValueError(f"Table '{table_name}' has none of the expected columns")
+        query = (
+            f"SELECT {', '.join(quote_ident(name) for name in columns)} "
+            f"FROM {quote_ident(table_name)}"
+        )
+        with conn.cursor() as cursor:
+            cursor.execute(query)
+            raw = cursor.fetchall()
+    return columns, [[_compact_value(value) for value in record] for record in raw]
+
+
 def get_table_ddl(table_name: str, database: str | None = None) -> str:
     with connection(database) as conn:
         ensure_table_exists(conn, table_name)
