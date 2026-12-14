@@ -88,18 +88,17 @@ def rows(folder: pathlib.Path, name: str) -> list[dict[str, str]]:
 
 
 def revenue_letter(value) -> str | None:
-    """AX ABCREVENUE: 0=A, 1=B, 2=C, 3=D, and so on."""
+    """AX ABCREVENUE: 1=A, 2=B, 3=C. Anything else is blank."""
     text = blank(value)
     if text is None:
         return None
-    if text.upper() in "ABCDEFG":
-        return text.upper()
-    try:
-        number = int(float(text))
-    except ValueError:
-        return None
-    if 0 <= number <= 6:
-        return "ABCDEFG"[number]
+    text = text.upper()
+    if text in ("1", "A"):
+        return "A"
+    if text in ("2", "B"):
+        return "B"
+    if text in ("3", "C"):
+        return "C"
     return None
 
 

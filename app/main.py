@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from app import db, auth as auth_module, forecast as forecast_module, ui_config as ui_config_module, assistant as assistant_module
 from app import reserved_in_stock
-from app.m7_ax_sync import schedule_loop, start_run, test_connection
+from app.m7_ax_sync import run_status, schedule_loop, start_run, test_connection
 from app.m7_schema import (
     CREATE_TABLES,
     LiveDatabaseRefused,
@@ -720,9 +720,25 @@ def m7_sync_request(
             return test_connection(db_name)
         if not start_run(db_name, full=action == "full"):
             return {"ok": False, "action": action, "detail": "A read is already running."}
-        return {"ok": True, "action": action, "detail": "Read started. The log updates as each feed finishes."}
+        return {"ok": True, "action": action, "detail": "Running."}
     except Exception as exc:
         return {"ok": False, "action": action, "detail": str(exc)}
+
+
+@app.get("/m7/sync/status")
+def m7_sync_status(
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    """Whether the AX read is still going. The run button returns before the read finishes."""
+    user = require_request_user(authorization, db_name)
+    if not user.get("is_m7_admin"):
+        raise HTTPException(status_code=403, detail="M7 admin access required")
+    try:
+        assert_m7_database_allowed(db_name)
+    except LiveDatabaseRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"ok": True, **run_status()}
 
 
 @app.get("/databases")

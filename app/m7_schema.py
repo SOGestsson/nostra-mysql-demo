@@ -234,6 +234,26 @@ def ensure_item_handling_easter(conn) -> str:
     return "added"
 
 
+def ensure_item_supply_columns(conn) -> str:
+    """Lead-time source and coverage (þekja) on the item. Empty until an item feed brings them."""
+    columns = (
+        ("lead_source", "VARCHAR(20) NULL"),
+        ("coverage_code", "TINYINT NULL"),
+        ("coverage_days", "INT NULL"),
+        ("coverage_group", "VARCHAR(40) NULL"),
+    )
+    added = []
+    with conn.cursor() as cursor:
+        for name, definition in columns:
+            cursor.execute("SHOW COLUMNS FROM items LIKE %s", (name,))
+            if cursor.fetchone():
+                continue
+            cursor.execute(f"ALTER TABLE items ADD COLUMN {name} {definition}")
+            added.append(name)
+    conn.commit()
+    return "added " + ", ".join(added) if added else "already present"
+
+
 def ensure_item_link_to_date(conn) -> str:
     """Add to_date on an existing m7_item_link. New databases get it from CREATE TABLE."""
     with conn.cursor() as cursor:
@@ -256,6 +276,7 @@ def create_m7_tables(conn) -> dict[str, str]:
     conn.commit()
     ensure_item_link_to_date(conn)
     ensure_item_handling_easter(conn)
+    ensure_item_supply_columns(conn)
     ensure_forecast_class_safety_stock(conn)
     ensure_abc_classes(conn)
     return states

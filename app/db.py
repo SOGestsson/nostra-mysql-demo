@@ -1156,7 +1156,8 @@ def list_rows(
                 params = ()
             else:
                 where = append_sql_filter("", sql_filter)
-                query = f"SELECT * FROM {quote_ident(table_name)} {where} LIMIT %s OFFSET %s"
+                order = " ORDER BY id DESC" if table_name == "m7_sync_feed" else ""
+                query = f"SELECT * FROM {quote_ident(table_name)} {where}{order} LIMIT %s OFFSET %s"
                 params = (limit, offset)
         try:
             with conn.cursor(dictionary=True) as cursor:
