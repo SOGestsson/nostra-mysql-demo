@@ -22,6 +22,7 @@ from app.m7_schema import (
     SUPPLY_TYPES,
     assert_m7_database_allowed,
     create_m7_tables,
+    ensure_item_supply_columns,
     replace_stock_history,
     replace_supply_orders,
 )
@@ -46,6 +47,7 @@ FEEDS = (
 
 _lock = threading.Lock()
 _running = False
+_detail = ""
 
 
 def _settings(conn) -> dict[str, str]:
@@ -121,17 +123,20 @@ def _text(value) -> str | None:
 
 
 def _letter(value) -> str | None:
+    """AX ABCREVENUE: 1=A, 2=B, 3=C. Anything else is blank.
+
+    This is not the forecast class. SPAFACTOR is 0=A through 6=G.
+    """
     text = _text(value)
     if text is None:
         return None
-    if text.upper() in "ABCDEFG":
-        return text.upper()
-    try:
-        number = int(float(text))
-    except ValueError:
-        return None
-    if 0 <= number <= 6:
-        return "ABCDEFG"[number]
+    text = text.upper()
+    if text in ("1", "A"):
+        return "A"
+    if text in ("2", "B"):
+        return "B"
+    if text in ("3", "C"):
+        return "C"
     return None
 
 
@@ -170,6 +175,35 @@ def _log(conn, run_id: str, feed: str, started: dt.datetime, status: str, loaded
     conn.commit()
 
 
+def _log_start(conn, run_id: str, feed: str, started: dt.datetime) -> int:
+    """Write the line before the query, so a feed that never returns is visible."""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO m7_sync_feed
+                (run_id, feed, started_at, finished_at, rows_loaded, status, message)
+            VALUES (%s, %s, %s, NULL, NULL, 'running', NULL)
+            """,
+            (run_id, feed, started),
+        )
+        log_id = cursor.lastrowid
+    conn.commit()
+    return int(log_id)
+
+
+def _log_finish(conn, log_id: int, status: str, loaded: int | None, message: str) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE m7_sync_feed
+            SET finished_at = %s, rows_loaded = %s, status = %s, message = %s
+            WHERE id = %s
+            """,
+            (dt.datetime.now(), loaded, status, (message or "")[:4000] or None, log_id),
+        )
+    conn.commit()
+
+
 def _merge(conn, feed: str, rows: list[dict], database: str, from_date: str, full: bool) -> str:
     if feed == "items":
         return _merge_items(conn, rows, database)
@@ -193,7 +227,15 @@ def _merge(conn, feed: str, rows: list[dict], database: str, from_date: str, ful
     raise RuntimeError(f"Unknown feed {feed}")
 
 
+def _order_cycle_days(code, days):
+    """Coverage period is the order cycle only for Tímabil (code 0)."""
+    if code is None or days is None:
+        return None
+    return days if int(code) == 0 else None
+
+
 def _merge_items(conn, rows: list[dict], database: str) -> str:
+    ensure_item_supply_columns(conn)
     with conn.cursor() as cursor:
         cursor.execute("SELECT item_number FROM items")
         known = {str(row[0]) for row in cursor.fetchall()}
@@ -244,6 +286,27 @@ def _merge_items(conn, rows: list[dict], database: str) -> str:
                 )
                 known.add(item)
                 inserted += 1
+            if "CoverageCode" in row:
+                code = row.get("CoverageCode")
+                code = None if code is None or str(code).strip() == "" else int(code)
+                period = row.get("CoveragePeriodDays")
+                period = None if period is None or str(period).strip() == "" else int(period)
+                cursor.execute(
+                    """
+                    UPDATE items SET
+                        lead_source=%s, coverage_code=%s, coverage_days=%s, coverage_group=%s,
+                        buy_freq=%s
+                    WHERE item_number=%s
+                    """,
+                    (
+                        _text(row.get("PurchaseLeadTimeSource")) or None,
+                        code,
+                        period,
+                        _text(row.get("CoverageGroup")) or None,
+                        _order_cycle_days(code, period),
+                        item,
+                    ),
+                )
             letter = _letter(row.get("ABCREVENUE"))
             if item in end_items and letter:
                 letters.append((item, letter))
@@ -454,31 +517,57 @@ def _run(database: str, full: bool) -> None:
     global _running
     run_id = str(uuid.uuid4())
     try:
-        with db.connection(database) as conn:
-            create_m7_tables(conn)
-            settings = _settings(conn)
-            from_date, use_full = _from_date(conn, settings, full)
-        _require_connection(settings)
-        sql_connection = _connect(settings)
+        try:
+            with db.connection(database) as conn:
+                create_m7_tables(conn)
+                settings = _settings(conn)
+                from_date, use_full = _from_date(conn, settings, full)
+            _require_connection(settings)
+            sql_connection = _connect(settings)
+        except Exception as exc:
+            log.exception("AX run failed before the first feed")
+            _set_detail(str(exc))
+            with db.connection(database) as conn:
+                _log(conn, run_id, "connect", dt.datetime.now(), "error", None, str(exc))
+            return
         try:
             sql_connection.timeout = 1800
+            failed = False
             for feed, filename, windowed in FEEDS:
                 started = dt.datetime.now()
+                _set_detail(feed)
+                with db.connection(database) as conn:
+                    log_id = _log_start(conn, run_id, feed, started)
                 try:
                     sql = _prepare_sql(filename, settings["sql_data_area"], from_date if windowed else None)
                     rows = _fetch(sql_connection, sql)
                     with db.connection(database) as conn:
                         message = _merge(conn, feed, rows, database, from_date, use_full)
-                        _log(conn, run_id, feed, started, "ok", len(rows), message)
+                        _log_finish(conn, log_id, "ok", len(rows), message)
                 except Exception as exc:
                     log.exception("AX feed %s failed", feed)
+                    failed = True
+                    _set_detail(str(exc))
                     with db.connection(database) as conn:
-                        _log(conn, run_id, feed, started, "error", None, str(exc))
+                        _log_finish(conn, log_id, "error", None, str(exc))
+            if not failed:
+                _set_detail("Finished.")
         finally:
             sql_connection.close()
     finally:
         with _lock:
             _running = False
+
+
+def _set_detail(text: str) -> None:
+    global _detail
+    with _lock:
+        _detail = text
+
+
+def run_status() -> dict[str, object]:
+    with _lock:
+        return {"running": _running, "detail": _detail}
 
 
 def start_run(database: str, full: bool) -> bool:
@@ -488,6 +577,7 @@ def start_run(database: str, full: bool) -> bool:
         if _running:
             return False
         _running = True
+        _detail = "Running."
     thread = threading.Thread(target=_run, args=(database, full), daemon=True)
     thread.start()
     return True
