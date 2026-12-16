@@ -1284,6 +1284,25 @@ def delete_row(table_name: str, row_id: Any, database: str | None = None) -> boo
             return cursor.rowcount > 0
 
 
+def _bc_org_latest_date(conn: MySQLConnection, item_id: int) -> date | None:
+    """Latest history day for a BC app-dev item, if mapped."""
+    if not _table_exists(conn, "bc_app_dev_items"):
+        return None
+    rows = _get_rows(
+        conn,
+        """
+        SELECT org_latest_date
+        FROM bc_app_dev_items
+        WHERE item_id = %s
+        LIMIT 1
+        """,
+        (item_id,),
+    )
+    if not rows:
+        return None
+    return _coerce_sql_date(rows[0].get("org_latest_date"))
+
+
 def get_sim_input_data(
     item_id: int,
     number_of_days: int = 900,
@@ -1291,6 +1310,7 @@ def get_sim_input_data(
     service_level: float = 0.95,
     start_day: date | None = None,
     end_day: date | None = None,
+    offset_days: int | None = None,
     database: str | None = None,
     include_reserved_in_stock: bool = False,
 ) -> dict[str, Any]:
@@ -1311,7 +1331,11 @@ def get_sim_input_data(
         history_rows = _fetch_item_history_sales(conn, database, item_id, item_number)
 
         history_dates = [row["consumption_date"] for row in history_rows if row["consumption_date"]]
-        series_end = end_day or date.today()
+        org_latest = _bc_org_latest_date(conn, item_id)
+        # BC: default to latest date in data so hermun continues without a gap to "today".
+        base_end = end_day or org_latest or date.today()
+        off = int(offset_days or 0)
+        series_end = base_end + timedelta(days=off)
         default_start = series_end - timedelta(days=number_of_days - 1)
         series_start = start_day or default_start
 
@@ -1387,14 +1411,23 @@ def get_sim_input_data(
                 for row in on_order_rows
             ]
 
-        if end_day is not None:
+        if series_end != date.today():
             sim_rio_on_order = _shift_on_order_for_sim_anchor(sim_rio_on_order, series_end)
+        # Current ERP qty_on_order is only valid for a live (today) anchor.
+        if series_end >= date.today():
+            sim_rio_on_order = _add_unscheduled_on_order(
+                sim_rio_on_order, item, item_id, series_end + timedelta(days=1)
+            )
 
-        # Same starting qty as the catalog grid (live_avail ± reserved when flagged).
-        # On-order stays on delivery days in the sim API — do not fold into actual_stock.
+        # Live path at latest data day; retrospective offset uses stock from that day.
         sim_start_stock = effective_stock_qty(
             item, include_reserved=include_reserved_in_stock
         )
+        live_anchor = org_latest or date.today()
+        if series_end < live_anchor:
+            hist_stock = _stock_qty_as_of(conn, item_id, series_end)
+            if hist_stock is not None:
+                sim_start_stock = hist_stock
 
         sim_rio_items = [
             {
@@ -2797,6 +2830,49 @@ def _coerce_sql_date(value: Any) -> date | None:
     return None
 
 
+def _stock_qty_as_of(
+    conn: MySQLConnection,
+    item_id: int,
+    as_of: date,
+) -> float | None:
+    """Stock on/before as_of from item_histories.stock_level, else stock_history."""
+    hist_cols = {c.name for c in get_columns(conn, "item_histories")}
+    if "stock_level" in hist_cols and "item_id" in hist_cols:
+        rows = _get_rows(
+            conn,
+            """
+            SELECT `stock_level`
+            FROM `item_histories`
+            WHERE `item_id` = %s
+              AND DATE(`consumption_date`) <= %s
+              AND `stock_level` IS NOT NULL
+            ORDER BY DATE(`consumption_date`) DESC
+            LIMIT 1
+            """,
+            (item_id, as_of),
+        )
+        if rows:
+            return _to_number(rows[0].get("stock_level"), default=0)
+
+    if _table_exists(conn, STOCK_HISTORY_TABLE):
+        rows = _get_rows(
+            conn,
+            f"""
+            SELECT stock_qty
+            FROM {quote_ident(STOCK_HISTORY_TABLE)}
+            WHERE item_id = %s
+              AND stock_date <= %s
+              AND stock_qty IS NOT NULL
+            ORDER BY stock_date DESC
+            LIMIT 1
+            """,
+            (item_id, as_of),
+        )
+        if rows:
+            return _to_number(rows[0].get("stock_qty"), default=0)
+    return None
+
+
 def _shift_on_order_for_sim_anchor(
     sim_rio_on_order: list[dict[str, Any]],
     anchor_day: date,
@@ -2817,6 +2893,39 @@ def _shift_on_order_for_sim_anchor(
             new_row["est_deliv_date"] = (anchor_day + (deliv - calendar_today)).isoformat()
         shifted.append(new_row)
     return shifted
+
+
+def _add_unscheduled_on_order(
+    sim_rio_on_order: list[dict[str, Any]],
+    item: dict[str, Any],
+    item_id: int,
+    delivery_day: date,
+) -> list[dict[str, Any]]:
+    """items.qty_on_order beyond the on_order lines due on/after delivery_day arrives on delivery_day.
+
+    The ERP on_order export drops lines past their expected delivery date while
+    qty_on_order still counts them; without this the sim reorders stock that is
+    already on its way.
+    """
+    ordered = _to_number(item.get("qty_on_order"), default=0)
+    scheduled = sum(
+        _to_number(row.get("est_deliv_qty"), default=0)
+        for row in sim_rio_on_order
+        if (_coerce_sql_date(row.get("est_deliv_date")) or delivery_day) >= delivery_day
+    )
+    missing = ordered - scheduled
+    if missing <= 0:
+        return sim_rio_on_order
+    return [
+        *sim_rio_on_order,
+        {
+            "item_id": item_id,
+            "item_number": item.get("item_number") or "",
+            "warehouse_name": "",
+            "est_deliv_date": delivery_day.isoformat(),
+            "est_deliv_qty": missing,
+        },
+    ]
 
 
 def _apply_due_on_order_to_stock(
@@ -3491,19 +3600,22 @@ def get_stock_history(
     database: str | None = None,
     limit: int = 1000,
 ) -> list[dict[str, Any]]:
+    """Return up to ``limit`` most recent stock points, oldest→newest."""
     with connection(database) as conn:
         _ensure_stock_history_table(conn)
-        return _get_rows(
+        rows = _get_rows(
             conn,
             f"""
             SELECT item_id, stock_date, stock_qty
             FROM {quote_ident(STOCK_HISTORY_TABLE)}
             WHERE item_id = %s
-            ORDER BY stock_date
+            ORDER BY stock_date DESC
             LIMIT %s
             """,
             (item_id, limit),
         )
+        rows.reverse()
+        return rows
 
 
 def upsert_roi_result(row: dict[str, Any], database: str | None = None) -> int:
