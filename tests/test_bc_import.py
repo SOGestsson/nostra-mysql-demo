@@ -123,6 +123,22 @@ def test_new_item_needs_lead_time_and_buy_frequency(existing):
     assert "buy_freq vantar" in messages
 
 
+def test_calculated_usage_fields_are_accepted(existing):
+    item = {
+        "item_number": "5",
+        "organisation": "Home Depot",
+        "forecasting_method": "trend",
+        "last_year_usage": 26679,
+        "num_move_last_year": 92,
+        "num_move_last_two_years": 181,
+        "num_move_last_three_years": 237,
+    }
+    result = _preview([_file("item.json", item)])
+    assert result["ok"], result["errors"]
+    assert "last_year_usage" in result["items"][0]["updated_fields"]
+    assert "num_move_last_two_years" in result["items"][0]["updated_fields"]
+
+
 def test_existing_item_is_updated_and_history_replaced(existing):
     item = {"item_number": "5", "organisation": "Home Depot", "stock_level": 12}
     history = [{"item_number": "5", "day": "2026-01-01", "actual_sale": 4}]
