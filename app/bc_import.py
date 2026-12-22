@@ -99,6 +99,14 @@ SPEC: list[dict[str, Any]] = [
             {"name": "safety_stock", "type": "number", "required": False, "min": 0, "description": "Öryggisbirgðir."},
             {"name": "forecasting_method", "type": "choice", "required": False, "choices": list(FORECASTING_METHODS),
              "description": "Spáaðferð: seasonal, trend eða flat_line."},
+            {"name": "last_year_usage", "type": "number", "required": False, "min": 0,
+             "description": "Notkun síðustu 365 daga. Reiknuð úr sölusögu ef hún er lesin inn með vörunni."},
+            {"name": "num_move_last_year", "type": "integer", "required": False, "min": 0,
+             "description": "Fjöldi daga með sölu síðustu 365 daga."},
+            {"name": "num_move_last_two_years", "type": "integer", "required": False, "min": 0,
+             "description": "Fjöldi daga með sölu síðustu 730 daga."},
+            {"name": "num_move_last_three_years", "type": "integer", "required": False, "min": 0,
+             "description": "Fjöldi daga með sölu síðustu 1095 daga."},
             {"name": "item_type", "type": "text", "required": False, "max_length": 16,
              "description": "Tegund, t.d. raw eða end_item."},
             {"name": "history_end_date", "type": "date", "required": False,
@@ -881,11 +889,25 @@ def _apply(conn: MySQLConnection, plans: list[_ItemPlan]) -> None:
                 elif plan.source is not None:
                     # The identifying columns matched already; leave them as stored.
                     columns = [name for name in fields if name not in ("item_number", "organisation")]
-                    if columns:
+                    assignments = []
+                    params: list[Any] = []
+                    # Compare against the stored frequency before this update overwrites it.
+                    if (
+                        "buy_freq" in columns
+                        and "purch_sugg_creation_date" in item_columns
+                        and "purch_sugg_creation_date" not in columns
+                    ):
+                        assignments.append(
+                            "`purch_sugg_creation_date` = IF(`buy_freq` <=> %s, `purch_sugg_creation_date`, NULL)"
+                        )
+                        params.append(fields["buy_freq"])
+                    for name in columns:
+                        assignments.append(f"{db.quote_ident(name)} = %s")
+                        params.append(fields[name])
+                    if assignments:
                         cursor.execute(
-                            f"UPDATE `items` SET {', '.join(db.quote_ident(c) + ' = %s' for c in columns)} "
-                            "WHERE `id` = %s",
-                            tuple(fields[c] for c in columns) + (plan.existing_id,),
+                            f"UPDATE `items` SET {', '.join(assignments)} WHERE `id` = %s",
+                            tuple(params) + (plan.existing_id,),
                         )
                 item_id = plan.existing_id if plan.existing_id is not None else plan.new_id
 

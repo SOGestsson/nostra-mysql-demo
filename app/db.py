@@ -1234,6 +1234,27 @@ def create_row(table_name: str, payload: dict[str, Any], database: str | None = 
         return data
 
 
+def _number_or_none(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:
+        return None
+    return number
+
+
+def buy_freq_changed(previous: Any, new: Any) -> bool:
+    """True when the two buy frequencies are not the same number."""
+    old_number = _number_or_none(previous)
+    new_number = _number_or_none(new)
+    if old_number is None or new_number is None:
+        return old_number is not new_number
+    return abs(old_number - new_number) > 1e-6
+
+
 def update_row(table_name: str, row_id: Any, payload: dict[str, Any], database: str | None = None) -> dict[str, Any] | None:
     if not payload:
         raise ValueError("Payload must include at least one field")
@@ -1247,6 +1268,25 @@ def update_row(table_name: str, row_id: Any, payload: dict[str, Any], database: 
 
         if table_name == "items" and "purchasing_method" in data:
             _apply_purchasing_method_override(conn, row_id, data.pop("purchasing_method"))
+
+        # A changed buy frequency makes the stored suggestion stale. Clearing its date
+        # puts the item into the next suggestion run; that run writes a fresh date.
+        if (
+            table_name == "items"
+            and "buy_freq" in data
+            and "purch_sugg_creation_date" not in data
+            and any(column.name == "purch_sugg_creation_date" for column in columns)
+        ):
+            with conn.cursor(dictionary=True) as cursor:
+                cursor.execute(
+                    f"SELECT {quote_ident('buy_freq')} AS buy_freq "
+                    f"FROM {quote_ident(table_name)} "
+                    f"WHERE {quote_ident(pk_column.name)} = %s",
+                    (row_id,),
+                )
+                current = cursor.fetchone()
+            if current is not None and buy_freq_changed(current.get("buy_freq"), data["buy_freq"]):
+                data = {"purch_sugg_creation_date": None, **data}
 
         if not data:
             conn.commit()
