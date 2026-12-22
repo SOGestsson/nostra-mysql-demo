@@ -1344,6 +1344,29 @@ def _bc_org_latest_date(conn: MySQLConnection, item_id: int) -> date | None:
     return _coerce_sql_date(rows[0].get("org_latest_date"))
 
 
+def sim_history_start(
+    series_end: date,
+    number_of_days: int,
+    first_history_day: date | None,
+    start_day: date | None = None,
+) -> date:
+    """First day of the simulation history window.
+
+    The requested window is the last ``number_of_days`` ending on ``series_end``.
+    When sales history begins after that window start, the series starts on the
+    first movement. Days before the first movement are left out, so they are not
+    sampled as zero sales. An explicit ``start_day`` is kept as given.
+    """
+    if start_day is not None:
+        return start_day
+    default_start = series_end - timedelta(days=number_of_days - 1)
+    if first_history_day is None or first_history_day > series_end:
+        return default_start
+    if first_history_day > default_start:
+        return first_history_day
+    return default_start
+
+
 def get_sim_input_data(
     item_id: int,
     number_of_days: int = 900,
@@ -1377,8 +1400,13 @@ def get_sim_input_data(
         base_end = end_day or org_latest or date.today()
         off = int(offset_days or 0)
         series_end = base_end + timedelta(days=off)
-        default_start = series_end - timedelta(days=number_of_days - 1)
-        series_start = start_day or default_start
+        first_history_day = min(history_dates) if history_dates else None
+        series_start = sim_history_start(
+            series_end,
+            number_of_days,
+            first_history_day,
+            start_day,
+        )
 
         if series_end < series_start:
             raise ValueError("end_day must be on or after start_day")
