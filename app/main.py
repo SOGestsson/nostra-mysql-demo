@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 
 from app import db, auth as auth_module, forecast as forecast_module, ui_config as ui_config_module, assistant as assistant_module
 from app import reserved_in_stock
+from app.algorithm_export import build_algorithm_export
+from app.bc_import import ImportRefused, import_spec, run_import
 from app.m7_ax_sync import run_status, schedule_loop, start_run, test_connection
 from app.m7_schema import (
     CREATE_TABLES,
@@ -175,8 +177,30 @@ class ForecastBatchPayload(BaseModel):
     item_ids: list[int]
 
 
+ALGORITHM_EXPORT_DATABASES = {"bc"}
+
+
+class AlgorithmExportPayload(BaseModel):
+    item_ids: list[int] = Field(default_factory=list, max_length=5000)
+
+
 class RoiBatchPayload(BaseModel):
     item_ids: list[int]
+
+
+BC_IMPORT_DATABASES = {"bc"}
+BC_IMPORT_MAX_CHARS = 30_000_000
+
+
+class BcImportFile(BaseModel):
+    name: str = Field(max_length=255)
+    content: str = Field(max_length=BC_IMPORT_MAX_CHARS)
+
+
+class BcImportPayload(BaseModel):
+    files: list[BcImportFile] = Field(min_length=1, max_length=50)
+    organisation: str = Field(default="", max_length=20)
+    dry_run: bool = True
 
 
 class ReplaceSyncedVendorsPayload(BaseModel):
@@ -853,6 +877,7 @@ def sim_input(
     service_level: float = Query(default=0.95, gt=0, le=1),
     start_day: date | None = Query(default=None),
     end_day: date | None = Query(default=None),
+    offset_days: int | None = Query(default=None),
     authorization: str = Header(default=""),
 ) -> dict[str, Any]:
     require_request_user(authorization, db_name)
@@ -864,6 +889,7 @@ def sim_input(
             service_level=service_level,
             start_day=start_day,
             end_day=end_day,
+            offset_days=offset_days,
             database=db_name,
         )
     except ValueError as exc:
@@ -1294,6 +1320,7 @@ def sim_prep(
     service_level: float = Query(default=0.95, gt=0, le=1),
     start_day: date | None = Query(default=None),
     end_day: date | None = Query(default=None),
+    offset_days: int | None = Query(default=None),
     include_reserved_in_stock: bool = Query(default=False),
     authorization: str = Header(default=""),
 ) -> list[dict[str, Any]]:
@@ -1308,6 +1335,7 @@ def sim_prep(
                 service_level=service_level,
                 start_day=start_day,
                 end_day=end_day,
+                offset_days=offset_days,
                 database=db_name,
                 include_reserved_in_stock=include_reserved_in_stock,
             )
@@ -1647,6 +1675,77 @@ def roi_overview(
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     except mysql.connector.Error as exc:
         raise HTTPException(status_code=500, detail=exc.msg) from exc
+
+
+@app.post("/export/algorithm-data")
+def export_algorithm_data(
+    payload: AlgorithmExportPayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> Response:
+    require_request_user(authorization, db_name)
+    if db_name not in ALGORITHM_EXPORT_DATABASES:
+        raise HTTPException(status_code=403, detail="Algorithm data export is only available for the bc database")
+    try:
+        content = build_algorithm_export(payload.item_ids, db_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
+    return Response(
+        content=content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="algorithm_data_{db_name}.zip"'},
+    )
+
+
+def _require_bc_import_database(db_name: str) -> None:
+    if db_name not in BC_IMPORT_DATABASES:
+        raise HTTPException(status_code=403, detail="Data import is only available for the bc database")
+
+
+@app.get("/bc-import/spec")
+def bc_import_spec(
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    """Which files the BC import accepts, their fields and an example of each."""
+    require_request_user(authorization, db_name)
+    _require_bc_import_database(db_name)
+    try:
+        with db.connection(db_name) as conn:
+            return import_spec(conn)
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
+
+
+@app.post("/bc-import")
+def bc_import(
+    payload: BcImportPayload,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    """Preview (dry_run, the default) or write an upload of JSON/CSV files."""
+    require_request_user(authorization, db_name)
+    _require_bc_import_database(db_name)
+    if sum(len(entry.content) for entry in payload.files) > BC_IMPORT_MAX_CHARS:
+        raise HTTPException(status_code=413, detail="Upload is too large (30 MB of text at most)")
+    try:
+        with db.connection(db_name) as conn:
+            result = run_import(
+                conn,
+                [entry.model_dump() for entry in payload.files],
+                organisation=payload.organisation,
+                dry_run=payload.dry_run,
+            )
+    except ImportRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
+    if not payload.dry_run and not result["ok"]:
+        # Nothing was written; the report says why.
+        raise HTTPException(status_code=422, detail=result)
+    return result
 
 
 @app.get("/roi/{item_id}/stock-history")

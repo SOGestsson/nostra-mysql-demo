@@ -163,6 +163,18 @@ ADMIN_TOKEN=<admin-jwt> DB_NAME=consumables ./scripts/set_consumables_config.sh
 - `GET /vendor-names?db=`
 - `PUT /items/{item_id}/vendor-override?db=`
 
+### Innlestur í BC appið (aðeins `db=bc`)
+
+- `GET /bc-import/spec?db=bc` — skráartegundirnar (vörur, sölusaga, pantanir á leiðinni, birgðasaga), dálkar og dæmi
+- `POST /bc-import?db=bc` — `{ "files": [{ "name", "content" }], "organisation": "", "dry_run": true }`.
+  `content` er texti JSON eða CSV skrár. `dry_run` (sjálfgefið) skilar forskoðun án þess að skrifa; `dry_run: false`
+  skrifar allt í einni færslu, eða ekkert ef einhver lína er ógild (422 með sömu skýrslu).
+  Vara er auðkennd með `organisation` + `item_number`: til → uppfærð og sölusaga/pantanir/birgðasaga úr skránum
+  koma í stað þeirra sem fyrir eru; ekki til → stofnuð og bætt í `bc_app_dev_items`.
+
+Próf á móti MySQL: `BC_IMPORT_TEST_MYSQL=host:port:user:password pytest tests/test_bc_import_mysql.py`
+(býr til eigin gagnagrunn og eyðir honum).
+
 ## Athugasemdir
 
 - `GET/PUT/DELETE` á staka röð gera ráð fyrir nákvæmlega einn primary key dálk.
