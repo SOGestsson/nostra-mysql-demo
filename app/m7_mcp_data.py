@@ -105,9 +105,15 @@ def effective_handling(handling_override, class_handling) -> str:
 
 
 def final_qty(model_qty, market_qty, override_qty, takes_forecast: bool) -> float | None:
+    """Hand-typed wins, including 0. Otherwise markaðsinngrip, otherwise the model forecast.
+
+    takes_forecast is kept so callers stay the same. The final quantity no longer depends on it.
+    """
     if override_qty is not None:
         return override_qty
-    return model_qty if takes_forecast else market_qty
+    if market_qty is not None:
+        return market_qty
+    return model_qty
 
 
 @dataclass

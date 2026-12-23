@@ -53,10 +53,12 @@ def test_horizon_starts_at_the_saved_month():
 
 
 def test_final_forecast_follows_the_item_page():
-    assert final_qty(10, 99, 7, True) == 7
-    assert final_qty(10, 99, None, True) == 10
-    assert final_qty(10, 99, None, False) == 99
-    assert final_qty(10, None, None, False) is None
+    for takes in (True, False):
+        assert final_qty(10, 99, 7, takes) == 7
+        assert final_qty(10, 99, 0, takes) == 0
+        assert final_qty(10, 99, None, takes) == 99
+        assert final_qty(10, None, None, takes) == 10
+        assert final_qty(None, None, None, takes) is None
 
 
 def test_stock_runs_out_the_day_after_the_last_unit_and_recovers_on_arrival():
