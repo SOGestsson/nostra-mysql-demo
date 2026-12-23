@@ -234,6 +234,40 @@ def _order_cycle_days(code, days):
     return days if int(code) == 0 else None
 
 
+def coverage_days_for_code(code, days):
+    """Only period planning keeps coverage days. Every other code stores 0.
+
+    A period item with no days stays empty so the app can show it as missing.
+    """
+    if code is None:
+        return None
+    if int(code) != 0:
+        return 0
+    if days is None or int(days) == 0:
+        return None
+    return int(days)
+
+
+def apply_coverage_period_rule(conn) -> None:
+    """Bring stored coverage days in line with the period rule. Runs on load."""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE items
+            SET coverage_days = 0, buy_freq = NULL
+            WHERE coverage_code IS NOT NULL AND coverage_code <> 0
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE items
+            SET coverage_days = NULL, buy_freq = NULL
+            WHERE coverage_code = 0 AND (coverage_days IS NULL OR coverage_days = 0)
+            """
+        )
+    conn.commit()
+
+
 def _merge_items(conn, rows: list[dict], database: str) -> str:
     ensure_item_supply_columns(conn)
     with conn.cursor() as cursor:
@@ -291,6 +325,7 @@ def _merge_items(conn, rows: list[dict], database: str) -> str:
                 code = None if code is None or str(code).strip() == "" else int(code)
                 period = row.get("CoveragePeriodDays")
                 period = None if period is None or str(period).strip() == "" else int(period)
+                period = coverage_days_for_code(code, period)
                 cursor.execute(
                     """
                     UPDATE items SET
@@ -317,6 +352,7 @@ def _merge_items(conn, rows: list[dict], database: str) -> str:
                 letters,
             )
     conn.commit()
+    apply_coverage_period_rule(conn)
     return (
         f"updated {updated}, inserted {inserted}; {mismatched} items have a different purchase unit, "
         f"MOQ left in that unit; revenue ABC {len(letters)} for classes B and C"

@@ -1,3 +1,5 @@
+Read `docs/SYSTEM.md` first.
+
 # Nostra MySQL CRUD API
 
 FastAPI REST API sem tengist MySQL og býður upp á generic CRUD, JWT auth, admin-stjórnun og domain endpoints fyrir Nostradamus/simulation vinnu.

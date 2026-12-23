@@ -50,6 +50,10 @@ from app.m7_mcp_data import (
 )
 
 _session: dict | None = None
+# Login from M7_MCP_EMAIL / M7_MCP_PASSWORD that has not succeeded yet. The server
+# must start even when the database cannot be reached (e.g. VPN not connected when
+# the Claude app starts), so the login is retried on the first tool call instead.
+_pending_login: tuple[str, str] | None = None
 
 
 def company_connection(database: str):
@@ -66,16 +70,26 @@ def company_connection(database: str):
 
 
 def current_user() -> dict:
+    if _session is None and _pending_login is not None:
+        email, password = _pending_login
+        try:
+            login_user(email, password)
+        except Exception as e:  # database down, VPN off, wrong password ...
+            raise RuntimeError(
+                f"Cannot log in to the M7 database as {email}: {e}. "
+                "Check the VPN / network connection to the database server and try again."
+            ) from e
     if _session is None:
         raise RuntimeError("Log in first. This connection has no company user yet.")
     return _session
 
 
 def login_user(email: str, password: str) -> dict:
-    global _session
+    global _session, _pending_login
     result = auth_module.login_user(email=email.strip(), password=password)
     user = result["user"]
     _session = user
+    _pending_login = None
     return {
         "email": user["email"],
         "database": user["database_name"],
@@ -723,7 +737,13 @@ def main() -> None:
     email = os.getenv("M7_MCP_EMAIL", "").strip()
     password = os.getenv("M7_MCP_PASSWORD", "")
     if email and password:
-        login_user(email, password)
+        global _pending_login
+        _pending_login = (email, password)
+        try:
+            login_user(email, password)
+        except Exception as e:  # start anyway; current_user() retries on the first call
+            import sys
+            print(f"M7 MCP: login at startup failed, will retry on first call: {e}", file=sys.stderr)
     server = build_server()
     if os.getenv("M7_MCP_TRANSPORT", "http").strip().lower() == "stdio":
         server.run(transport="stdio")
