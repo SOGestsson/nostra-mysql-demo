@@ -14,6 +14,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 from app import db, auth as auth_module, forecast as forecast_module, ui_config as ui_config_module, assistant as assistant_module
+from app import purch_mcp_tools
 from app import reserved_in_stock
 from app.algorithm_export import build_algorithm_export
 from app.bc_import import ImportRefused, import_spec, run_import
@@ -492,6 +493,45 @@ def assistant_providers(
 ) -> assistant_module.AssistantProvidersResponse:
     require_request_user(authorization)
     return assistant_module.list_assistant_providers()
+
+
+class AssistantMcpCall(BaseModel):
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/assistant/mcp/tools")
+def assistant_mcp_tools(
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    return {"database": db_name, "tools": purch_mcp_tools.openai_tools()}
+
+
+@app.post("/assistant/mcp/call")
+def assistant_mcp_call(
+    payload: AssistantMcpCall,
+    db_name: str = Query(..., alias="db"),
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    require_request_user(authorization, db_name)
+    try:
+        result = purch_mcp_tools.call_tool(
+            db_name,
+            payload.name,
+            payload.arguments,
+            authorization=authorization,
+        )
+        return {"ok": True, "result": result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except forecast_module.ForecastEngineError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except mysql.connector.Error as exc:
+        raise HTTPException(status_code=500, detail=exc.msg) from exc
 
 
 @app.post("/assistant/chat", response_model=assistant_module.AssistantChatResponse)

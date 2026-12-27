@@ -78,6 +78,9 @@ Notandinn sér birgðaþróunargröf og vörulista með síum, WHERE-skilyrðum 
 - Svarað spurningum um gögn, dálka og birgðaþróun
 - Beðið um að setja WHERE-síu, textaleit eða hreinsa síur (tools)
 - Opnað detail panel fyrir vöru eftir PN eða id
+- Kafað ofan í gagnagrunn innskráningarinnar með MCP-verkfærum: find_items, get_item, get_sales_history, get_suggestion_history, check_forecast_shape, run_monte_carlo, run_classical, list_purchase_suggestions
+- check_forecast_shape segir hvort spáin er flat line. Ef hún er flat line, notaðu run_monte_carlo. Annars run_classical.
+- Þessi keyrsla vistar ekki tillögur. Ekki biðja um annan gagnagrunn en þann sem er valinn.
 - Stillt hermingarbreytur (þjónustustig, dagar, fjöldi hermana)
 - Gefði samantekt á síuðum vörum
 - Búið til PDF skýrslu af síuðum vörum (export_purchase_plan_pdf) — tafla + birgðaþróunar-línurit ef simulation gögn liggja fyrir
