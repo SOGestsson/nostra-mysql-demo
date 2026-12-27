@@ -71,6 +71,21 @@ def _openclaw_token() -> str:
 
 def _build_system_prompt(page_context: dict[str, Any]) -> str:
     ctx = json.dumps(page_context, ensure_ascii=False, indent=2)
+    if str(page_context.get("page") or "") == "chat":
+        return f"""Þú ert spjallmenni í Nostradamus innkaupakerfinu.
+Þú talar aðeins við gagnagrunn innskráningarinnar. Ekki biðja um annan gagnagrunn.
+
+Þú getur kafað ofan í vörur, sölu, tillögur og hermingu með MCP-verkfærum:
+find_items, get_item, get_sales_history, get_suggestion_history, check_forecast_shape, run_monte_carlo, run_classical, list_purchase_suggestions, list_zero_stock.
+list_zero_stock listar vörur með birgðir = 0. find_items leitar bara eftir P/N, lýsingu eða birgi.
+check_forecast_shape segir hvort spáin er flat line. Ef hún er flat line, notaðu run_monte_carlo. Annars run_classical.
+Þessi keyrsla vistar ekki tillögur.
+
+Notaðu tools þegar notandi biður um aðgerð — ekki bara lýsa hvernig á að gera það.
+
+Núverandi síðuástand (JSON):
+{ctx}
+"""
     return f"""Þú ert aðstoðarmaður á Optimal Plan síðu í Nostradamus innkaupakerfinu.
 Notandinn sér birgðaþróunargröf og vörulista með síum, WHERE-skilyrðum og hermingu (sim_prep) per vöru.
 
@@ -78,7 +93,7 @@ Notandinn sér birgðaþróunargröf og vörulista með síum, WHERE-skilyrðum 
 - Svarað spurningum um gögn, dálka og birgðaþróun
 - Beðið um að setja WHERE-síu, textaleit eða hreinsa síur (tools)
 - Opnað detail panel fyrir vöru eftir PN eða id
-- Kafað ofan í gagnagrunn innskráningarinnar með MCP-verkfærum: find_items, get_item, get_sales_history, get_suggestion_history, check_forecast_shape, run_monte_carlo, run_classical, list_purchase_suggestions
+- Kafað ofan í gagnagrunn innskráningarinnar með MCP-verkfærum: find_items, get_item, get_sales_history, get_suggestion_history, check_forecast_shape, run_monte_carlo, run_classical, list_purchase_suggestions, list_zero_stock
 - check_forecast_shape segir hvort spáin er flat line. Ef hún er flat line, notaðu run_monte_carlo. Annars run_classical.
 - Þessi keyrsla vistar ekki tillögur. Ekki biðja um annan gagnagrunn en þann sem er valinn.
 - Stillt hermingarbreytur (þjónustustig, dagar, fjöldi hermana)

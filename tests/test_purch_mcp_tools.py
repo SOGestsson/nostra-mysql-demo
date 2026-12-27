@@ -31,3 +31,22 @@ def test_tool_names_are_the_chat_tools():
     assert "check_forecast_shape" in TOOL_NAMES
     assert "run_monte_carlo" in TOOL_NAMES
     assert "run_classical" in TOOL_NAMES
+    assert "list_zero_stock" in TOOL_NAMES
+
+
+def test_call_tool_lists_zero_stock_on_the_login_database(monkeypatch):
+    seen = {}
+
+    def fake(database, limit=20):
+        seen["database"] = database
+        seen["limit"] = limit
+        return {"ok": True}
+
+    monkeypatch.setattr("app.purch_mcp_tools.list_zero_stock", fake)
+    result = call_tool(
+        "consumables",
+        "list_zero_stock",
+        {"limit": 8, "db": "bc", "database": "drilling"},
+    )
+    assert result == {"ok": True}
+    assert seen == {"database": "consumables", "limit": 8}

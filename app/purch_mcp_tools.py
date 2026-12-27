@@ -123,6 +123,16 @@ TOOL_SPECS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_zero_stock",
+        "description": "Lista vörur með birgðir = 0 í gagnagrunni innskráningarinnar.",
+        "parameters": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "description": "Hámarksfjöldi, sjálfgefið 20"}},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 TOOL_NAMES = {spec["name"] for spec in TOOL_SPECS}
@@ -411,6 +421,36 @@ def run_classical(database: str, item_number: str, authorization: str) -> dict[s
     return summary
 
 
+def list_zero_stock(database: str, limit: int = 20) -> dict[str, Any]:
+    cap = _limit(limit, 20, 50)
+    with db.connection(database) as conn:
+        columns = _item_columns(conn)
+        if "stock_level" not in columns:
+            return {"database": database, "count": 0, "total": 0, "items": []}
+        selected = [name for name in ITEM_FIELDS if name in columns]
+        where = append_sql_filter(
+            "WHERE COALESCE(`stock_level`, 0) = 0",
+            db._sql_filter_for_table(database, "items"),
+        )
+        total_rows = db._get_rows(
+            conn,
+            f"SELECT COUNT(*) AS total FROM items {where}",
+            (),
+        )
+        total = int((total_rows[0] or {}).get("total") or 0) if total_rows else 0
+        rows = db._get_rows(
+            conn,
+            f"SELECT {', '.join('`' + name + '`' for name in selected)} FROM items {where} ORDER BY item_number LIMIT %s",
+            (cap,),
+        )
+    return {
+        "database": database,
+        "count": len(rows),
+        "total": total,
+        "items": [_public_item(row) for row in rows],
+    }
+
+
 def list_purchase_suggestions(database: str, limit: int = 20) -> dict[str, Any]:
     cap = _limit(limit, 20, 50)
     with db.connection(database) as conn:
@@ -452,4 +492,6 @@ def call_tool(database: str, name: str, arguments: dict[str, Any] | None, author
         return run_classical(database, str(args.get("item_number") or ""), authorization)
     if name == "list_purchase_suggestions":
         return list_purchase_suggestions(database, args.get("limit", 20))
+    if name == "list_zero_stock":
+        return list_zero_stock(database, args.get("limit", 20))
     raise ValueError(f"Óþekkt MCP tool: {name}")

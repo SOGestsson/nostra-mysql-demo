@@ -113,6 +113,11 @@ def build_server():
         """List items with an open purchase suggestion in the login database."""
         return _run("list_purchase_suggestions", {"limit": limit})
 
+    @mcp.tool()
+    def list_zero_stock(limit: int = 20) -> dict:
+        """List items with stock level 0 in the login database."""
+        return _run("list_zero_stock", {"limit": limit})
+
     return mcp
 
 

@@ -32,3 +32,5 @@ deploy.sh
 
 # Docker
 *.tar
+
+.env
