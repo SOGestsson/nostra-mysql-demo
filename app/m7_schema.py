@@ -148,6 +148,7 @@ CREATE_TABLES: dict[str, str] = {
             forecast_month TINYINT NOT NULL,
             qty DECIMAL(18, 4) NOT NULL,
             model VARCHAR(64) NULL,
+            forecast_group VARCHAR(32) NULL,
             run_id VARCHAR(64) NULL,
             UNIQUE KEY uq_m7_forecast_item_month (item_number, forecast_year, forecast_month)
         )
@@ -254,6 +255,48 @@ def ensure_item_supply_columns(conn) -> str:
     return "added " + ", ".join(added) if added else "already present"
 
 
+def ensure_item_safety_columns(conn) -> str:
+    """Per-item production time, and the safety stock last returned by the engine."""
+    columns = (
+        ("production_days", "INT NULL"),
+        ("calculated_qty", "DECIMAL(18, 4) NULL"),
+        ("calculated_source", "VARCHAR(20) NULL"),
+        ("calculated_check", "VARCHAR(20) NULL"),
+        ("calculated_days", "INT NULL"),
+        ("calculated_service_level", "DECIMAL(8, 4) NULL"),
+        ("calculated_history_end", "DATE NULL"),
+        ("calculated_model", "VARCHAR(64) NULL"),
+        ("calculated_monthly", "MEDIUMTEXT NULL"),
+    )
+    added = []
+    with conn.cursor() as cursor:
+        cursor.execute("SHOW TABLES LIKE 'm7_item_safety'")
+        if not cursor.fetchone():
+            return "missing table"
+        for name, definition in columns:
+            cursor.execute("SHOW COLUMNS FROM m7_item_safety LIKE %s", (name,))
+            if cursor.fetchone():
+                continue
+            cursor.execute(f"ALTER TABLE m7_item_safety ADD COLUMN {name} {definition}")
+            added.append(name)
+    conn.commit()
+    return "added " + ", ".join(added) if added else "already present"
+
+
+def ensure_forecast_group(conn) -> str:
+    """The history group chosen with the model, for example season."""
+    with conn.cursor() as cursor:
+        cursor.execute("SHOW TABLES LIKE 'm7_forecast'")
+        if not cursor.fetchone():
+            return "missing table"
+        cursor.execute("SHOW COLUMNS FROM m7_forecast LIKE 'forecast_group'")
+        if cursor.fetchone():
+            return "already present"
+        cursor.execute("ALTER TABLE m7_forecast ADD COLUMN forecast_group VARCHAR(32) NULL")
+    conn.commit()
+    return "added"
+
+
 def ensure_item_link_to_date(conn) -> str:
     """Add to_date on an existing m7_item_link. New databases get it from CREATE TABLE."""
     with conn.cursor() as cursor:
@@ -277,6 +320,8 @@ def create_m7_tables(conn) -> dict[str, str]:
     ensure_item_link_to_date(conn)
     ensure_item_handling_easter(conn)
     ensure_item_supply_columns(conn)
+    ensure_item_safety_columns(conn)
+    ensure_forecast_group(conn)
     ensure_forecast_class_safety_stock(conn)
     ensure_abc_classes(conn)
     return states
@@ -463,6 +508,7 @@ def normalize_m7_forecast_rows(rows: list[dict]) -> tuple[list[tuple], list[str]
             raise ValueError(f"Bad forecast month {month} for {item_number}")
         model = row.get("model")
         run_id = row.get("run_id")
+        group = row.get("forecast_group")
         site = str(row.get("site") or "").strip()[:16]
         prepared.append(
             (
@@ -473,6 +519,7 @@ def normalize_m7_forecast_rows(rows: list[dict]) -> tuple[list[tuple], list[str]
                 None if model is None else str(model)[:64],
                 None if run_id is None else str(run_id)[:64],
                 site,
+                None if group is None else str(group)[:32],
             )
         )
         if item_number not in seen:
@@ -516,8 +563,8 @@ def replace_m7_forecast(conn, rows: list[dict]) -> dict[str, int]:
             cursor.executemany(
                 """
                 INSERT INTO m7_forecast
-                    (item_number, forecast_year, forecast_month, qty, model, run_id, site)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    (item_number, forecast_year, forecast_month, qty, model, run_id, site, forecast_group)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 prepared,
             )
@@ -525,10 +572,10 @@ def replace_m7_forecast(conn, rows: list[dict]) -> dict[str, int]:
             cursor.executemany(
                 """
                 INSERT INTO m7_forecast
-                    (item_number, forecast_year, forecast_month, qty, model, run_id)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                    (item_number, forecast_year, forecast_month, qty, model, run_id, forecast_group)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                [row[:6] for row in prepared],
+                [(*row[:6], row[7]) for row in prepared],
             )
     conn.commit()
     return {
